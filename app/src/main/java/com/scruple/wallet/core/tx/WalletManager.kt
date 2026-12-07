@@ -40,8 +40,8 @@ object WalletManager {
         backend: SqisignBackend = NativeSqisignBackend,
     ): Pair<WalletData, String> {
         require(entropy.size == 32) { "Entropy must be exactly 32 bytes" }
-        val phrase = try {
-            Bip39.fromEntropy(entropy)
+        val (phrase, entropyHex) = try {
+            Bip39.fromEntropy(entropy) to HexCodec.encode(entropy)
         } finally {
             Arrays.fill(entropy, 0)
         }
@@ -49,6 +49,7 @@ object WalletManager {
         return try {
             val base = WalletData(
                 masterSeedHex = HexCodec.encode(seed),
+                mnemonicEntropyHex = entropyHex,
                 nextIndex = 0L,
                 nextReceiveIndex = 0L,
                 nextChangeIndex = 1L,
@@ -66,10 +67,17 @@ object WalletManager {
         gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
         backend: SqisignBackend = NativeSqisignBackend,
     ): WalletData {
+        val entropy = Bip39.toEntropy(phrase)
+        val entropyHex = try {
+            HexCodec.encode(entropy)
+        } finally {
+            Arrays.fill(entropy, 0)
+        }
         val seed = Bip39.toSeed(phrase, "")
         return try {
             var wallet = WalletData(
                 masterSeedHex = HexCodec.encode(seed),
+                mnemonicEntropyHex = entropyHex,
                 nextIndex = 0L,
                 nextReceiveIndex = 0L,
                 nextChangeIndex = 1L,

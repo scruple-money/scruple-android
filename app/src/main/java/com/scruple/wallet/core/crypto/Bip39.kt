@@ -61,10 +61,10 @@ object Bip39 {
     }
 
     /**
-     * Validate a BIP-39 English mnemonic (word count, wordlist membership, and SHA-256 checksum).
-     * Returns the normalized space-separated mnemonic or throws [IllegalArgumentException].
+     * Validate a BIP-39 English mnemonic and return its raw entropy bytes (16–32 bytes).
+     * Callers are responsible for zeroizing the returned array after use.
      */
-    fun validateAndNormalize(phrase: String): String {
+    fun toEntropy(phrase: String): ByteArray {
         val nfkd = Normalizer.normalize(phrase.trim(), Normalizer.Form.NFKD)
         val words = nfkd.split(Regex("\\s+")).filter { it.isNotEmpty() }.map { it.lowercase() }
         require(words.size in setOf(12, 15, 18, 21, 24)) {
@@ -95,12 +95,25 @@ object Bip39 {
             }
         }
         val hash = MessageDigest.getInstance("SHA-256").digest(entropy)
-        Arrays.fill(entropy, 0)
         val expectedChecksum = (hash[0].toInt() and 0xFF) ushr (8 - checksumBits)
-        require(checksumExtracted == expectedChecksum) {
-            "Invalid BIP-39 mnemonic checksum"
+        if (checksumExtracted != expectedChecksum) {
+            Arrays.fill(entropy, 0)
+            throw IllegalArgumentException("Invalid BIP-39 mnemonic checksum")
         }
-        return words.joinToString(" ")
+        return entropy
+    }
+
+    /**
+     * Validate a BIP-39 English mnemonic (word count, wordlist membership, and SHA-256 checksum).
+     * Returns the normalized space-separated mnemonic or throws [IllegalArgumentException].
+     */
+    fun validateAndNormalize(phrase: String): String {
+        val entropy = toEntropy(phrase)
+        return try {
+            fromEntropy(entropy)
+        } finally {
+            Arrays.fill(entropy, 0)
+        }
     }
 
     fun isValid(phrase: String): Boolean = runCatching { validateAndNormalize(phrase) }.isSuccess

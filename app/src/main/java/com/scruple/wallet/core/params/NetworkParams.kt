@@ -272,6 +272,7 @@ data class NetworkParams(
             "seed1.scruple.money:18333",
             "seed2.scruple.money:18333",
             "seed3.scruple.money:18333",
+            "vm-2294.lnvps.cloud:18333",
         )
 
         val TESTNET_DNS_SEEDS: List<String> = listOf(

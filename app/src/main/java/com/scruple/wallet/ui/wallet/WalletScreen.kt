@@ -24,10 +24,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.AcUnit
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NorthEast
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SouthWest
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material3.Button
@@ -132,6 +135,7 @@ fun WalletScreen(
                     onCreateWallet = { actions.onOpenSheet(WalletSheetMode.CREATE) },
                     onRecoverWallet = { actions.onOpenSheet(WalletSheetMode.RECOVER) },
                     onOpenSwitcher = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
+                    onPairSharedVault = actions::onOpenMultisigPairing,
                 )
             }
         } else {
@@ -143,6 +147,20 @@ fun WalletScreen(
                     onSendClick = { actions.onOpenSheet(WalletSheetMode.SEND) },
                     onReceiveClick = { actions.onOpenSheet(WalletSheetMode.RECEIVE) },
                     onFrozenClick = actions::onNavigateToCoinsUtxos,
+                )
+            }
+
+            item(key = "wallet_shared_vaults_strip") {
+                SharedVaultsQuickStrip(
+                    vaultCount = state.savedMultisigVaultCount,
+                    onOpenVaults = actions::onNavigateToMultisigVaults,
+                    onPairPc = actions::onOpenMultisigPairing,
+                )
+            }
+
+            item(key = "wallet_backup_phrase_strip") {
+                BackupRecoveryPhraseQuickStrip(
+                    onOpenBackup = actions::onOpenRecoveryPhraseBackup,
                 )
             }
         }
@@ -243,6 +261,7 @@ fun WalletScreen(
         WalletSheetMode.UNLOCK,
         WalletSheetMode.CREATE,
         WalletSheetMode.BACKUP,
+        WalletSheetMode.VIEW_SEED_PHRASE,
         WalletSheetMode.RECOVER,
         WalletSheetMode.ENCRYPT,
         WalletSheetMode.DELETE,
@@ -381,6 +400,7 @@ private fun WalletNoActiveCard(
     onCreateWallet: () -> Unit,
     onRecoverWallet: () -> Unit,
     onOpenSwitcher: () -> Unit,
+    onPairSharedVault: () -> Unit,
 ) {
     val normalizedNet = stateNetworkLabelOrDefault(networkLabel)
     ScrupleCard(
@@ -457,6 +477,150 @@ private fun WalletNoActiveCard(
                 ) {
                     Text("Recover")
                 }
+            }
+            TextButton(
+                onClick = onPairSharedVault,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Shield,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.size(6.dp))
+                Text("Pair Shared Vault with PC")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SharedVaultsQuickStrip(
+    vaultCount: Int,
+    onOpenVaults: () -> Unit,
+    onPairPc: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    ScrupleCard(
+        onClick = onOpenVaults,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = ScrupleColors.BadgeTintAlpha)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Shield,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column {
+                    Text(
+                        text = if (vaultCount > 0) "Shared Vaults ($vaultCount)" else "Shared Vaults",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = if (vaultCount > 0) {
+                            "View vaults or pair another PC"
+                        } else {
+                            "Protect savings with PC + Phone + Backup"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onPairPc,
+                shape = CircleShape,
+                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.QrCodeScanner,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(modifier = Modifier.size(5.dp))
+                Text("Pair PC", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackupRecoveryPhraseQuickStrip(
+    onOpenBackup: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    ScrupleCard(
+        onClick = onOpenBackup,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(semantic.warning.copy(alpha = ScrupleColors.BadgeTintAlpha)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Key,
+                        contentDescription = null,
+                        tint = semantic.warning,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column {
+                    Text(
+                        text = "Back Up Recovery Phrase",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "View your 24-word recovery phrase offline",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onOpenBackup,
+                shape = CircleShape,
+                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text("Back Up", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
