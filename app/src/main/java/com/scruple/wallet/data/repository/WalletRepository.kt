@@ -1060,52 +1060,60 @@ class WalletRepository(
             }
             Triple(net, k, updatedWallet.masterSeedHex)
         }
-        val pk = key.pubkeyBytes()
-        require(!pk.contentEquals(invite.initiatorPubkey)) {
-            "This phone holds the exact same key as the PC wallet. Use a separate wallet on this phone for multisig security."
-        }
         val wantPool = invite.effectivePoolSize
-        val extraPubkeys: List<ByteArray> = if (wantPool > 1 && !masterSeedHex.isNullOrBlank()) {
+        val useAccountDerivation = invite.account != 0L && !masterSeedHex.isNullOrBlank()
+        val (pk, skForPop, extraPubkeys) = if (!masterSeedHex.isNullOrBlank() && (wantPool > 1 || useAccountDerivation)) {
             val seed = HexCodec.decodeStrict(masterSeedHex.trim())
             try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                    val derived = ScrupleHd.deriveMultisigPubkeyPool(
-                        masterSeed64 = seed,
-                        account = invite.account,
-                        startIndex = 1L,
-                        count = wantPool - 1,
-                        backend = sqisignBackend,
-                        onProgress = onPoolProgress,
-                    )
-                    derived
+                    val (pk0, sk0) = if (useAccountDerivation) {
+                        ScrupleHd.deriveMultisigKeypair(seed, invite.account, 0L, sqisignBackend)
+                    } else {
+                        key.pubkeyBytes() to key.secretKeyBytes()
+                    }
+                    val extras = if (wantPool > 1) {
+                        ScrupleHd.deriveMultisigPubkeyPool(
+                            masterSeed64 = seed,
+                            account = invite.account,
+                            startIndex = 1L,
+                            count = wantPool - 1,
+                            backend = sqisignBackend,
+                            onProgress = onPoolProgress,
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    Triple(pk0, sk0, extras)
                 }
             } finally {
                 Arrays.fill(seed, 0)
             }
         } else {
-            emptyList()
+            Triple(key.pubkeyBytes(), key.secretKeyBytes(), emptyList())
         }
-        val popMsg = if (extraPubkeys.isEmpty()) {
-            MultisigPairingCodec.computeResponsePopMessage(
-                network = activeNetwork,
-                sessionId = invite.sessionId,
-                initiatorPubkey = invite.initiatorPubkey,
-                cosignerPubkey = pk,
-            )
-        } else {
-            MultisigPairingCodec.computeResponsePopMessageV2(
-                network = activeNetwork,
-                sessionId = invite.sessionId,
-                initiatorPubkey = invite.initiatorPubkey,
-                cosignerPubkey = pk,
-                extraPubkeys = extraPubkeys,
-            )
-        }
-        val sk = key.secretKeyBytes()
         val popSig = try {
-            sqisignBackend.sign(sk, popMsg)
+            require(!pk.contentEquals(invite.initiatorPubkey)) {
+                "This phone holds the exact same key as the PC wallet. Use a separate wallet on this phone for multisig security."
+            }
+            val popMsg = if (extraPubkeys.isEmpty()) {
+                MultisigPairingCodec.computeResponsePopMessage(
+                    network = activeNetwork,
+                    sessionId = invite.sessionId,
+                    initiatorPubkey = invite.initiatorPubkey,
+                    cosignerPubkey = pk,
+                )
+            } else {
+                MultisigPairingCodec.computeResponsePopMessageV2(
+                    network = activeNetwork,
+                    sessionId = invite.sessionId,
+                    initiatorPubkey = invite.initiatorPubkey,
+                    cosignerPubkey = pk,
+                    extraPubkeys = extraPubkeys,
+                )
+            }
+            sqisignBackend.sign(skForPop, popMsg)
         } finally {
-            Arrays.fill(sk, 0)
+            Arrays.fill(skForPop, 0)
         }
         val cleanLabel = MultisigPairingCodec.sanitizeLabelForWire(phoneLabel, "My Phone")
         val response = MultisigPairingCodec.Response(
@@ -1301,18 +1309,10 @@ class WalletRepository(
         }
     }
 
-    /** Return this wallet's decrypted 24-word mnemonic phrase (if stored) for local-seed vault recovery. */
+    /** Return this wallet's verified 24-word mnemonic phrase (if stored & matching master seed). */
     suspend fun getLocalRecoveryMnemonicOrNull(): String? = mutex.withLock {
         val session = unlockedSession ?: return@withLock null
-        val entropyHex = session.wallet.mnemonicEntropyHex?.takeIf { it.isNotBlank() } ?: return@withLock null
-        runCatching {
-            val entropy = HexCodec.decodeStrict(entropyHex)
-            try {
-                Bip39.fromEntropy(entropy)
-            } finally {
-                Arrays.fill(entropy, 0)
-            }
-        }.getOrNull()
+        runCatching { session.wallet.recoveryMnemonicWords()?.joinToString(" ") }.getOrNull()
     }
 
     private fun resolveOrDerivePrimaryCosignerKeyLocked(wallet: WalletData): Pair<WalletData, KeyRecord> {
@@ -1398,23 +1398,31 @@ class WalletRepository(
         val utxoMap = utxos.associate { it.outpoint to it.utxo }
 
         var historyFailed = false
+        val pageSize = 250
+        val maxEntriesPerChunk = 2_000
         for (chunk in hashHexList.chunked(900)) {
-            val res = rpc.getAddressHistory(
-                addrHashes = chunk,
-                includeMempool = true,
-                limit = 100,
-                offset = 0,
-            )
-            val rows = res.getOrNull()
-            if (rows == null) {
-                historyFailed = true
-                break
-            }
-            for (r in rows) {
-                if (seenTxids.add(r.txid.lowercase())) {
-                    history.add(r)
+            var offset = 0
+            while (offset < maxEntriesPerChunk) {
+                val res = rpc.getAddressHistory(
+                    addrHashes = chunk,
+                    includeMempool = true,
+                    limit = pageSize,
+                    offset = offset,
+                )
+                val rows = res.getOrNull()
+                if (rows == null) {
+                    historyFailed = true
+                    break
                 }
+                for (r in rows) {
+                    if (seenTxids.add(r.txid.lowercase())) {
+                        history.add(r)
+                    }
+                }
+                if (rows.size < pageSize) break
+                offset += pageSize
             }
+            if (historyFailed) break
         }
         if (historyFailed) {
             val mempool = rpc.getMempool().getOrNull()

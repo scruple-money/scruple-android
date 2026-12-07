@@ -175,6 +175,7 @@ data class ExportVaultQrUi(
     val securityCode: String,
     val vaultAddress: String,
     val qrPayload: String,
+    val qrFrames: List<String> = emptyList(),
 )
 
 data class MultisigPairingUiState(

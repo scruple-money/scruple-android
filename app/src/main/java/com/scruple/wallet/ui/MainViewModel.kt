@@ -198,8 +198,8 @@ class MainViewModel(
     private val _nodeLocal = MutableStateFlow(NodeLocalState())
     private val _fallbackPayout = MutableStateFlow<PayoutAddress?>(null)
 
-    private val vaultConfigs = LinkedHashMap<String, MultisigConfig>()
-    private val vaultUtxosCache = LinkedHashMap<String, List<SpendableUtxo>>()
+    private val vaultConfigs = java.util.concurrent.ConcurrentHashMap<String, MultisigConfig>()
+    private val vaultUtxosCache = java.util.concurrent.ConcurrentHashMap<String, List<SpendableUtxo>>()
     private val vaultBalancesCache = MutableStateFlow<Map<String, VaultBalanceSnapshot>>(emptyMap())
     private val minerPrefsMutex = Mutex()
     private val networkTransitionMutex = Mutex()
@@ -207,6 +207,8 @@ class MainViewModel(
     private var activePairingInvite: MultisigPairingCodec.Invite? = null
     private var activePairingSessionId: ByteArray? = null
     private var activePairingPhonePubkey: ByteArray? = null
+    private var activePairingPhoneExtraPubkeys: List<ByteArray>? = null
+    private var activePairingExpectedAccount: Long? = null
     private var pendingFinalVault: MultisigPairingCodec.FinalVault? = null
     private var lanFinalVaultPollJob: Job? = null
     private var phoneLanServer: com.scruple.wallet.network.pairing.PhoneLanPairingServer? = null
@@ -1666,6 +1668,12 @@ class MainViewModel(
                     onSuccess = { (encodedResponse, phonePk) ->
                         activePairingSessionId = invite.sessionId.copyOf()
                         activePairingPhonePubkey = phonePk.copyOf()
+                        activePairingExpectedAccount = invite.account
+                        activePairingPhoneExtraPubkeys = runCatching {
+                            (MultisigPairingCodec.decode(encodedResponse) as? MultisigPairingCodec.Response)
+                                ?.extraPubkeys
+                                ?.map { it.copyOf() }
+                        }.getOrNull() ?: emptyList()
                         val qrFrames = runCatching {
                             MultisigPairingCodec.encodeChunkedQr(encodedResponse)
                         }.getOrDefault(listOf(encodedResponse))
@@ -1798,9 +1806,11 @@ class MainViewModel(
                 )
             }
             viewModelScope.launch {
-                val savedVaultModel = finalVault.toSavedVault()
                 val res = withContext(ioDispatcher) {
-                    container.walletRepository.saveMultisigVault(savedVaultModel)
+                    runCatching {
+                        val savedVaultModel = finalVault.toSavedVault()
+                        container.walletRepository.saveMultisigVault(savedVaultModel).getOrThrow()
+                    }
                 }
                 res.fold(
                     onSuccess = { saved ->
@@ -1889,25 +1899,41 @@ class MainViewModel(
                 postToast("Vault is not persisted yet")
                 return
             }
-            container.walletRepository.encodeSavedVaultQr(saved).fold(
-                onSuccess = { payload ->
-                    _coinsLocal.update {
-                        it.copy(
-                            multisig = it.multisig.copy(
-                                exportVaultQrModal = ExportVaultQrUi(
-                                    vaultName = vault.name,
-                                    threshold = vault.threshold,
-                                    totalCosigners = vault.totalCosigners,
-                                    securityCode = vault.securityCode,
-                                    vaultAddress = vault.vaultAddress,
-                                    qrPayload = payload,
+            viewModelScope.launch {
+                val encodedRes = withContext(defaultDispatcher) {
+                    container.walletRepository.encodeSavedVaultQr(saved, includeBackupReserve = false)
+                        .map { payload ->
+                            val frames = if (payload.length <= MultisigPairingCodec.MAX_SINGLE_QR_CHARS) {
+                                listOf(payload)
+                            } else {
+                                runCatching {
+                                    MultisigPairingCodec.encodeChunkedQr(payload)
+                                }.getOrDefault(emptyList())
+                            }
+                            payload to frames
+                        }
+                }
+                encodedRes.fold(
+                    onSuccess = { (payload, frames) ->
+                        _coinsLocal.update {
+                            it.copy(
+                                multisig = it.multisig.copy(
+                                    exportVaultQrModal = ExportVaultQrUi(
+                                        vaultName = vault.name,
+                                        threshold = vault.threshold,
+                                        totalCosigners = vault.totalCosigners,
+                                        securityCode = vault.securityCode,
+                                        vaultAddress = vault.vaultAddress,
+                                        qrPayload = payload,
+                                        qrFrames = frames,
+                                    ),
                                 ),
-                            ),
-                        )
-                    }
-                },
-                onFailure = { err -> postToast(err.message ?: "Unable to export vault QR") },
-            )
+                            )
+                        }
+                    },
+                    onFailure = { err -> postToast(err.message ?: "Unable to export vault QR") },
+                )
+            }
         }
 
         override fun onMultisigDismissExportVaultQr() {
@@ -2902,15 +2928,6 @@ class MainViewModel(
                     }
                     triples.add(Triple(label, role, phrase))
                 }
-                _coinsLocal.update {
-                    it.copy(
-                        multisig = it.multisig.copy(
-                            recoverySheet = it.multisig.recoverySheet.copy(
-                                seedPhrases = List(rec.seedTotal) { "" },
-                            ),
-                        ),
-                    )
-                }
                 container.walletRepository.recoverVaultFromAllMnemonics(
                     name = rec.seedVaultName.ifBlank { "Recovered Vault" },
                     threshold = rec.seedThreshold,
@@ -3007,7 +3024,6 @@ class MainViewModel(
                 it.copy(
                     multisig = it.multisig.copy(
                         cosignSheet = it.multisig.cosignSheet.copy(
-                            emergencyPaperPhrase = "",
                             isBusy = true,
                             busyLabel = "Signing with Paper Backup in RAM…",
                             errorMessage = null,
@@ -3018,6 +3034,15 @@ class MainViewModel(
             viewModelScope.launch(defaultDispatcher) {
                 container.walletRepository.signPartialTxWithEphemeralMnemonic(partial, phrase, vault).fold(
                     onSuccess = { (signed, added) ->
+                        _coinsLocal.update { cur ->
+                            cur.copy(
+                                multisig = cur.multisig.copy(
+                                    cosignSheet = cur.multisig.cosignSheet.copy(
+                                        emergencyPaperPhrase = "",
+                                    ),
+                                ),
+                            )
+                        }
                         applyParsedPartialTx(
                             partial = signed,
                             encodedJson = container.walletRepository.encodePartialTxJson(signed),
@@ -4045,6 +4070,8 @@ class MainViewModel(
         activePairingInvite = null
         activePairingSessionId = null
         activePairingPhonePubkey = null
+        activePairingPhoneExtraPubkeys = null
+        activePairingExpectedAccount = null
         pendingFinalVault = null
     }
 
@@ -4395,6 +4422,8 @@ class MainViewModel(
     private fun handleFinalVaultMessage(finalVault: MultisigPairingCodec.FinalVault) {
         val activeSession = activePairingSessionId
         val expectedPhonePk = activePairingPhonePubkey
+        val expectedPhoneExtra = activePairingPhoneExtraPubkeys
+        val expectedAccount = activePairingExpectedAccount
 
         if (activeSession != null && expectedPhonePk != null) {
             if (finalVault.isStandaloneExport || !finalVault.sessionId.contentEquals(activeSession)) {
@@ -4402,6 +4431,7 @@ class MainViewModel(
                     it.copy(
                         multisig = it.multisig.copy(
                             pairing = it.multisig.pairing.copy(
+                                isBusy = false,
                                 errorMessage = "Session mismatch: this Final Vault QR is from a different pairing session. Please scan the Final Vault QR on the same PC.",
                             ),
                         ),
@@ -4409,18 +4439,51 @@ class MainViewModel(
                 }
                 return
             }
-            val phoneIncluded = finalVault.cosigners.any { it.pubkey.contentEquals(expectedPhonePk) }
-            if (!phoneIncluded) {
+            if (expectedAccount != null && finalVault.account != expectedAccount) {
                 _coinsLocal.update {
                     it.copy(
                         multisig = it.multisig.copy(
                             pairing = it.multisig.pairing.copy(
+                                isBusy = false,
+                                errorMessage = "Safety check failed: Final Vault account (${finalVault.account}) does not match invited account ($expectedAccount). Do not save this vault.",
+                            ),
+                        ),
+                    )
+                }
+                return
+            }
+            val phoneCosigner = finalVault.cosigners.firstOrNull { it.pubkey.contentEquals(expectedPhonePk) }
+            if (phoneCosigner == null) {
+                _coinsLocal.update {
+                    it.copy(
+                        multisig = it.multisig.copy(
+                            pairing = it.multisig.pairing.copy(
+                                isBusy = false,
                                 errorMessage = "Safety check failed: this phone's key is missing from the vault. Do not save this vault.",
                             ),
                         ),
                     )
                 }
                 return
+            }
+            if (expectedPhoneExtra != null) {
+                val poolMatches = phoneCosigner.extraPubkeys.size == expectedPhoneExtra.size &&
+                    phoneCosigner.extraPubkeys.indices.all { i ->
+                        phoneCosigner.extraPubkeys[i].contentEquals(expectedPhoneExtra[i])
+                    }
+                if (!poolMatches) {
+                    _coinsLocal.update {
+                        it.copy(
+                            multisig = it.multisig.copy(
+                                pairing = it.multisig.pairing.copy(
+                                    isBusy = false,
+                                    errorMessage = "Safety check failed: this phone's rotating address keypool in the Final Vault does not match the keys this phone signed. Do not save this vault.",
+                                ),
+                            ),
+                        )
+                    }
+                    return
+                }
             }
         } else if (expectedPhonePk != null) {
             // Came from Share My Phone Key (`k`): confirm phone's key is inside the vault.

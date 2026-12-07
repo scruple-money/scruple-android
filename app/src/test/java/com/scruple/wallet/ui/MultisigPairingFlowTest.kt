@@ -417,6 +417,126 @@ class MultisigPairingFlowTest {
     }
 
     @Test
+    fun finalVaultRejectsSubstitutedRotatedPoolOrAccountMismatchAndExportChunksRotatingQr() = runBlocking {
+        val failingLan = object : LanPairingSender {
+            override suspend fun postPairingResponse(callbackUrl: String, responsePayload: String): Result<Unit> =
+                Result.failure(RuntimeException("Connection refused"))
+        }
+        val (container, vm, _) = buildEnv(lanSender = failingLan)
+
+        container.walletRepository.createWallet("phone-rot", ByteArray(32) { 0x55 }, "").getOrThrow()
+        awaitUntil { vm.coinsUiState.value.walletOpen }
+
+        val pcSeed = ByteArray(64) { 0x22 }
+        val pcPool = com.scruple.wallet.core.crypto.ScrupleHd.deriveMultisigPubkeyPool(
+            pcSeed,
+            0L,
+            0L,
+            40,
+            DeterministicFakeSqisign,
+        )
+        val sessionId = HexCodec.decodeStrict("0123456789abcdef")
+
+        val inviteQr = MultisigPairingCodec.encodeInvite(
+            MultisigPairingCodec.Invite(
+                network = Network.MAINNET,
+                sessionId = sessionId,
+                threshold = 2,
+                totalKeys = 2,
+                vaultName = "Rotating Vault",
+                initiatorRole = CosignerRole.DESKTOP,
+                initiatorLabel = "PC",
+                initiatorPubkey = pcPool[0],
+                account = 0L,
+                poolSize = 40,
+            ),
+        )
+        vm.coinsActions.onOpenMultisigPairing()
+        vm.coinsActions.onMultisigManualCodeChanged(inviteQr)
+        vm.coinsActions.onMultisigSubmitManualCode()
+        awaitUntil { vm.coinsUiState.value.multisig.pairing.step == MultisigPairingStep.REVIEW_INVITE }
+
+        vm.coinsActions.onMultisigApprovePairing()
+        awaitUntil { vm.coinsUiState.value.multisig.pairing.step == MultisigPairingStep.SEND_RESPONSE }
+        val respPayload = vm.coinsUiState.value.multisig.pairing.responsePayload
+        val phoneResp = MultisigPairingCodec.decode(respPayload) as MultisigPairingCodec.Response
+        assertEquals(39, phoneResp.extraPubkeys.size)
+
+        vm.coinsActions.onMultisigAdvanceToScanFinal()
+
+        // Attack 1: Same index-0 pubkeys & identical Security Code, but substituted phone key at index 1!
+        val tamperedExtra = phoneResp.extraPubkeys.toMutableList()
+        val (bogusPk, _) = DeterministicFakeSqisign.keypairFromSeed32(ByteArray(32) { 0x77 })
+        tamperedExtra[0] = bogusPk
+        val tamperedCosigners = listOf(
+            MultisigPairingCodec.FinalCosigner(CosignerRole.DESKTOP, "PC", pcPool[0], pcPool.drop(1)),
+            MultisigPairingCodec.FinalCosigner(CosignerRole.PHONE, "My Phone", phoneResp.cosignerPubkey, tamperedExtra),
+        ).sortedWith { a, b -> compareUnsignedBytes(a.pubkey, b.pubkey) }
+        val tamperedFinalQr = MultisigPairingCodec.encodeFinalVault(
+            MultisigPairingCodec.FinalVault(
+                network = Network.MAINNET,
+                sessionId = sessionId,
+                threshold = 2,
+                vaultName = "Rotating Vault",
+                account = 0L,
+                cosigners = tamperedCosigners,
+            ),
+        )
+        vm.coinsActions.onMultisigManualCodeChanged(tamperedFinalQr)
+        vm.coinsActions.onMultisigSubmitManualCode()
+        awaitUntil { vm.coinsUiState.value.multisig.pairing.errorMessage?.contains("keypool") == true }
+        assertEquals(MultisigPairingStep.SCAN_FINAL_VAULT, vm.coinsUiState.value.multisig.pairing.step)
+
+        // Attack 2: Same keys, but PC silently altered `account` from 0 -> 2!
+        val goodCosigners = listOf(
+            MultisigPairingCodec.FinalCosigner(CosignerRole.DESKTOP, "PC", pcPool[0], pcPool.drop(1)),
+            MultisigPairingCodec.FinalCosigner(CosignerRole.PHONE, "My Phone", phoneResp.cosignerPubkey, phoneResp.extraPubkeys),
+        ).sortedWith { a, b -> compareUnsignedBytes(a.pubkey, b.pubkey) }
+        val wrongAccountQr = MultisigPairingCodec.encodeFinalVault(
+            MultisigPairingCodec.FinalVault(
+                network = Network.MAINNET,
+                sessionId = sessionId,
+                threshold = 2,
+                vaultName = "Rotating Vault",
+                account = 2L,
+                cosigners = goodCosigners,
+            ),
+        )
+        vm.coinsActions.onMultisigManualCodeChanged(wrongAccountQr)
+        vm.coinsActions.onMultisigSubmitManualCode()
+        awaitUntil { vm.coinsUiState.value.multisig.pairing.errorMessage?.contains("account") == true }
+        assertEquals(MultisigPairingStep.SCAN_FINAL_VAULT, vm.coinsUiState.value.multisig.pairing.step)
+
+        // Honest Final Vault succeeds, saves off-Main cleanly, and Export Vault QR produces valid chunks!
+        val goodFinalQr = MultisigPairingCodec.encodeFinalVault(
+            MultisigPairingCodec.FinalVault(
+                network = Network.MAINNET,
+                sessionId = sessionId,
+                threshold = 2,
+                vaultName = "Rotating Vault",
+                account = 0L,
+                cosigners = goodCosigners,
+            ),
+        )
+        vm.coinsActions.onMultisigManualCodeChanged(goodFinalQr)
+        vm.coinsActions.onMultisigSubmitManualCode()
+        awaitUntil { vm.coinsUiState.value.multisig.pairing.step == MultisigPairingStep.VERIFY_SECURITY_CODE }
+        vm.coinsActions.onMultisigConfirmSavePairedVault()
+        awaitUntil { vm.coinsUiState.value.multisig.vaults.size == 1 }
+
+        val savedUi = vm.coinsUiState.value.multisig.vaults.first()
+        vm.coinsActions.onMultisigExportVaultQr(savedUi)
+        awaitUntil { vm.coinsUiState.value.multisig.exportVaultQrModal != null }
+        val modal = vm.coinsUiState.value.multisig.exportVaultQrModal!!
+        assertTrue(modal.qrPayload.length > MultisigPairingCodec.MAX_SINGLE_QR_CHARS)
+        assertTrue("Rotating export must produce multiple animated QR frames", modal.qrFrames.size > 1)
+        assertTrue(
+            "Every animated export frame must fit easily inside a single QR code",
+            modal.qrFrames.all { it.length <= MultisigPairingCodec.MAX_SINGLE_QR_CHARS },
+        )
+    }
+
+    @Test
     fun legacyWalletWithoutStoredEntropyShowsGracefulBackupMessage() = runBlocking {
         val (container, vm, _) = buildEnv()
         val created = container.walletRepository.createWallet("legacy-check").getOrThrow()

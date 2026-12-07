@@ -520,15 +520,34 @@ data class WalletData(
     /**
      * Reconstruct the BIP-39 recovery phrase words from persisted [mnemonicEntropyHex], or `null`
      * for legacy wallets that predate recovery-phrase storage.
+     *
+     * Cryptographically verifies that the reconstructed mnemonic derives the exact persisted
+     * [masterSeedHex] (matching Rust `Wallet::recovery_mnemonic()`), throwing on mismatch so
+     * corrupted/mismatched entropy can never silently display or recover the wrong 24 words.
      */
     fun recoveryMnemonicWords(): List<String>? {
         val hex = mnemonicEntropyHex?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val entropy = HexCodec.decodeStrict(hex)
-        return try {
-            Bip39.fromEntropy(entropy).split(' ')
+        val expectedSeed = decodeMasterSeed()
+        val phrase = try {
+            Bip39.fromEntropy(entropy)
         } finally {
             java.util.Arrays.fill(entropy, 0)
         }
+        if (expectedSeed != null) {
+            val derivedSeed = Bip39.toSeed(phrase, "")
+            try {
+                val matches = derivedSeed.size == expectedSeed.size &&
+                    java.security.MessageDigest.isEqual(derivedSeed, expectedSeed)
+                require(matches) {
+                    "Stored recovery phrase entropy does not match wallet master seed"
+                }
+            } finally {
+                java.util.Arrays.fill(derivedSeed, 0)
+                java.util.Arrays.fill(expectedSeed, 0)
+            }
+        }
+        return phrase.split(' ')
     }
 
     fun addressHashes(): List<ByteArray> = keys.map { it.addrHashBytes() }
@@ -557,16 +576,31 @@ data class WalletData(
      * Validate every `KeyRecord` and migrate legacy HD indices identically to `Wallet::validate_and_normalize`.
      */
     fun validateAndNormalize(): WalletData {
-        decodeMasterSeed()
-        mnemonicEntropyHex?.trim()?.takeIf { it.isNotEmpty() }?.let { hex ->
-            val entropy = HexCodec.decodeStrict(hex)
-            try {
-                require(entropy.size in setOf(16, 20, 24, 28, 32)) {
-                    "mnemonic_entropy_hex must decode to 16, 20, 24, 28, or 32 bytes"
+        val masterSeed = decodeMasterSeed()
+        try {
+            mnemonicEntropyHex?.trim()?.takeIf { it.isNotEmpty() }?.let { hex ->
+                val entropy = HexCodec.decodeStrict(hex)
+                val phrase = try {
+                    require(entropy.size in setOf(16, 20, 24, 28, 32)) {
+                        "mnemonic_entropy_hex must decode to 16, 20, 24, 28, or 32 bytes"
+                    }
+                    Bip39.fromEntropy(entropy)
+                } finally {
+                    java.util.Arrays.fill(entropy, 0)
                 }
-            } finally {
-                java.util.Arrays.fill(entropy, 0)
+                if (masterSeed != null) {
+                    val derived = Bip39.toSeed(phrase, "")
+                    try {
+                        require(java.security.MessageDigest.isEqual(derived, masterSeed)) {
+                            "mnemonic_entropy_hex does not derive master_seed_hex"
+                        }
+                    } finally {
+                        java.util.Arrays.fill(derived, 0)
+                    }
+                }
             }
+        } finally {
+            if (masterSeed != null) java.util.Arrays.fill(masterSeed, 0)
         }
         keys.forEachIndexed { i, rec ->
             val pk = try {
@@ -877,6 +911,7 @@ data class SavedMultisigVault(
             "cosigner count ${cosigners.size} out of range 1..=${ScrupleConstants.MAX_MULTISIG_KEYS}"
         }
         var expectedPoolLen: Int? = null
+        val pools = ArrayList<List<ByteArray>>(cosigners.size)
         val normalizedCosigners = cosigners.map { c ->
             val pool = c.decodePubkeyPool()
             val reserve = c.decodeBackupReserve()
@@ -890,6 +925,7 @@ data class SavedMultisigVault(
                     "mismatched cosigner pool sizes (${pool.size} vs $expectedPoolLen)"
                 }
             }
+            pools.add(pool)
             c.copy(pubkeyHex = HexCodec.encode(pool[0]))
         }
         val pks = normalizedCosigners.map { it.pubkeyBytes() }
@@ -898,6 +934,17 @@ data class SavedMultisigVault(
         val cleanId = id.trim().lowercase()
         require(cleanId == expectedId) {
             "vault id '$id' does not match derived multisig addr_hash '$expectedId'"
+        }
+        // Enforce per-index pubkey uniqueness across cosigners for every rotated index `1..poolLen`.
+        val poolLen = expectedPoolLen ?: 1
+        for (idx in 1 until poolLen) {
+            for (i in pools.indices) {
+                for (j in (i + 1) until pools.size) {
+                    require(!pools[i][idx].contentEquals(pools[j][idx])) {
+                        "duplicate cosigner public key at rotated pool index $idx"
+                    }
+                }
+            }
         }
         return copy(
             id = expectedId,

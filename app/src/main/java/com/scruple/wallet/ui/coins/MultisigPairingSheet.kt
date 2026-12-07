@@ -1424,12 +1424,48 @@ fun ExportVaultQrSheet(
                 }
             }
 
-            QrCodeCard(
-                content = modal.qrPayload,
-                qrSize = 264.dp,
-                caption = "Tip: If your PC webcam struggles to scan, dim your phone screen slightly. Tap QR to enlarge.",
-                expandable = true,
-            )
+            val frames = modal.qrFrames.ifEmpty {
+                if (modal.qrPayload.length <= com.scruple.wallet.core.crypto.MultisigPairingCodec.MAX_SINGLE_QR_CHARS) {
+                    listOf(modal.qrPayload)
+                } else {
+                    emptyList()
+                }
+            }
+            if (frames.isNotEmpty()) {
+                var frameIdx by remember(frames) { mutableIntStateOf(0) }
+                LaunchedEffect(frames) {
+                    if (frames.size > 1) {
+                        while (true) {
+                            delay(380L)
+                            frameIdx = (frameIdx + 1) % frames.size
+                        }
+                    }
+                }
+                val activeQr = frames[frameIdx.coerceIn(0, frames.lastIndex)]
+                val caption = if (frames.size > 1) {
+                    "Animated QR · Frame ${frameIdx + 1} / ${frames.size} — tap to enlarge, or use Share/Copy below (or Backup Config .json) for instant import."
+                } else {
+                    "Tip: If your PC webcam struggles to scan, dim your phone screen slightly. Tap QR to enlarge."
+                }
+                QrCodeCard(
+                    content = activeQr,
+                    qrSize = 264.dp,
+                    caption = caption,
+                    expandable = true,
+                )
+            } else {
+                ScrupleCard(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentPadding = PaddingValues(ScrupleSpacing.md),
+                ) {
+                    Text(
+                        text = "This rotating vault is too large for a single QR code. Use Share Code or Copy Code below (or Backup Config .json in Vault Details) to import on another device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

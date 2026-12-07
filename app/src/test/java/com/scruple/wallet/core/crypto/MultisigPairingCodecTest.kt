@@ -567,4 +567,59 @@ class MultisigPairingCodecTest {
         assertTrue(runCatching { MultisigPairingCodec.encodeLanHandoff(sess, "8.8.8.8", 45821) }.isFailure)
         assertTrue(runCatching { MultisigPairingCodec.encodeLanHandoff(sess, "192.168.0.176", 80) }.isFailure)
     }
+
+    @Test
+    fun walletRecoveryMnemonicRejectsCorruptedEntropyMismatch() {
+        val goodWallet = WalletManager.fromMnemonic(GOLDEN_MNEMONIC_PC, gapLimit = 0, backend = object : SqisignBackend {
+            override fun isAvailable() = true
+            override fun keypairFromSeed32(seed32: ByteArray) = ByteArray(ScrupleConstants.PK_LEN) to ByteArray(ScrupleConstants.SK_LEN)
+            override fun sign(secretKey: ByteArray, message: ByteArray) = ByteArray(ScrupleConstants.SIG_LEN)
+            override fun verify(pubkey: ByteArray, message: ByteArray, signature: ByteArray) = true
+        })
+        assertEquals(GOLDEN_MNEMONIC_PC.split(' '), goodWallet.recoveryMnemonicWords())
+        goodWallet.validateAndNormalize()
+
+        // Tamper mnemonicEntropyHex so it decodes to a different valid 12-word phrase whose seed
+        // does NOT match masterSeedHex -> BOTH recoveryMnemonicWords() and validateAndNormalize() MUST reject!
+        val otherEntropyHex = HexCodec.encode(Bip39.toEntropy(GOLDEN_MNEMONIC_PHONE))
+        val corrupted = goodWallet.copy(mnemonicEntropyHex = otherEntropyHex)
+        assertTrue(runCatching { corrupted.recoveryMnemonicWords() }.isFailure)
+        assertTrue(runCatching { corrupted.validateAndNormalize() }.isFailure)
+    }
+
+    @Test
+    fun rotatedPoolDuplicateKeysRejectedByCodecAndSavedVault() {
+        val pkA0 = HexCodec.decodeStrict(PC_PK_HEX)
+        val pkB0 = HexCodec.decodeStrict(PHONE_PK_HEX)
+        val pkDup1 = HexCodec.decodeStrict(BACKUP_PK_HEX)
+        val cosigners = listOf(
+            MultisigPairingCodec.FinalCosigner(CosignerRole.PHONE, "Phone", pkB0, extraPubkeys = listOf(pkDup1)),
+            MultisigPairingCodec.FinalCosigner(CosignerRole.DESKTOP, "PC", pkA0, extraPubkeys = listOf(pkDup1)),
+        )
+        assertTrue(
+            runCatching {
+                MultisigPairingCodec.encodeFinalVault(
+                    MultisigPairingCodec.FinalVault(
+                        network = Network.MAINNET,
+                        sessionId = HexCodec.decodeStrict(SESSION_HEX),
+                        threshold = 2,
+                        vaultName = "Dup Vault",
+                        cosigners = cosigners,
+                    ),
+                )
+            }.isFailure,
+        )
+        assertTrue(
+            runCatching {
+                SavedMultisigVault.create(
+                    name = "Dup Vault",
+                    threshold = 2,
+                    cosigners = listOf(
+                        VaultCosigner("Phone", CosignerRole.PHONE, PHONE_PK_HEX, VaultCosigner.packPubkeyPoolB64(listOf(pkB0, pkDup1))),
+                        VaultCosigner("PC", CosignerRole.DESKTOP, PC_PK_HEX, VaultCosigner.packPubkeyPoolB64(listOf(pkA0, pkDup1))),
+                    ),
+                )
+            }.isFailure,
+        )
+    }
 }

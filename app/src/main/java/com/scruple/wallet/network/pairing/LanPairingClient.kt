@@ -137,7 +137,7 @@ class PhoneLanPairingServer private constructor(
     }
 
     companion object {
-        private const val MAX_BODY_BYTES = 2_000_000
+        private const val MAX_BODY_BYTES = 4_000_000
         private const val MAX_REQUESTS = 32
 
         fun start(

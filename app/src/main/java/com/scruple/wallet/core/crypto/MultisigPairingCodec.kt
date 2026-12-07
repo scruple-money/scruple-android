@@ -1286,6 +1286,19 @@ object MultisigPairingCodec {
                 )
             }
         }
+        // Enforce per-index pubkey uniqueness across all cosigners for every rotated index `1..poolSize`.
+        for (extraIdx in 0 until expectedExtra) {
+            for (i in cosigners.indices) {
+                val pkI = cosigners[i].extraPubkeys[extraIdx]
+                for (j in (i + 1) until cosigners.size) {
+                    if (pkI.contentEquals(cosigners[j].extraPubkeys[extraIdx])) {
+                        throw IllegalArgumentException(
+                            "Duplicate cosigner public key at rotated pool index ${extraIdx + 1}"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun decodeStrictUtf8(bytes: ByteArray): String {
