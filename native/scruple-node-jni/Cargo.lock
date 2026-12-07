@@ -596,8 +596,8 @@ dependencies = [
 
 [[package]]
 name = "scruple"
-version = "0.0.1"
-source = "git+https://github.com/scruple-money/scruple.git?branch=master#b20d38ce6f5fb4ff80d58b6a96af7a5674a09502"
+version = "0.0.4"
+source = "git+https://github.com/scruple-money/scruple.git?branch=master#b8d5cc69905a4afda8034f43a65a7e9d219ba89b"
 dependencies = [
  "argon2",
  "bip39",
@@ -612,6 +612,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqisign-rs",
+ "sqisign-verify",
  "thiserror 2.0.21",
  "zeroize",
 ]

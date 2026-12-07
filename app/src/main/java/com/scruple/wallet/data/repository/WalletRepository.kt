@@ -2,16 +2,23 @@ package com.scruple.wallet.data.repository
 
 import com.scruple.wallet.core.codec.HexCodec
 import com.scruple.wallet.core.crypto.AddressCodec
+import com.scruple.wallet.core.crypto.Bip39
+import com.scruple.wallet.core.crypto.MultisigPairingCodec
+import com.scruple.wallet.core.crypto.ScrupleHd
 import com.scruple.wallet.core.crypto.NativeSqisignBackend
 import com.scruple.wallet.core.crypto.SqisignBackend
 import com.scruple.wallet.core.model.AddressInfo
 import com.scruple.wallet.core.model.BalanceBreakdown
+import com.scruple.wallet.core.model.CosignerRole
 import com.scruple.wallet.core.model.FeeRatePresets
 import com.scruple.wallet.core.model.KeyRecord
 import com.scruple.wallet.core.model.MultisigConfig
 import com.scruple.wallet.core.model.OutPoint
 import com.scruple.wallet.core.model.PartialTx
 import com.scruple.wallet.core.model.RescanSummary
+import com.scruple.wallet.core.model.SavedMultisigVault
+import com.scruple.wallet.core.model.VaultBackupConfig
+import com.scruple.wallet.core.model.VaultCosigner
 import com.scruple.wallet.core.model.SpendableUtxo
 import com.scruple.wallet.core.model.Transaction
 import com.scruple.wallet.core.model.TxBuildPreview
@@ -57,6 +64,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Arrays
 
 /**
  * Snapshot of active wallet session, balance breakdown, synced UTXOs, history, addresses,
@@ -104,6 +112,18 @@ data class BumpFeeResult(
     val bump: TxBump,
     val preview: TxBuildPreview,
     val rpcResult: BumpTxResultDto,
+)
+
+/** Live confirmed + mempool balance, used-address, and activity snapshot for an `xsl2:` multisig vault. */
+data class VaultBalanceSnapshot(
+    val matureGrains: Long = 0L,
+    val immatureGrains: Long = 0L,
+    val unconfirmedIncomingGrains: Long = 0L,
+    val pendingOutgoingGrains: Long = 0L,
+    val utxoCount: Int = 0,
+    val utxos: List<SpendableUtxo> = emptyList(),
+    val recentActivity: List<AddressHistoryEntryDto> = emptyList(),
+    val usedAddrHashes: Set<String> = emptySet(),
 )
 
 /**
@@ -994,8 +1014,322 @@ class WalletRepository(
     }
 
     // -----------------------------------------------------------------------
-    // Native M-of-N Multisig (`xsl2:`) Vaults & Offline Cosigning
+    // Native M-of-N Multisig (`xsl2:`) Vaults, QR Pairing & Offline Cosigning
     // -----------------------------------------------------------------------
+
+    /**
+     * Resolve and persist this device's primary cosigner key (HD index `0` receive key for HD
+     * wallets, guaranteeing standard 24-word recovery always restores it; first key for legacy).
+     */
+    suspend fun ensureLocalCosignerKey(): Result<KeyRecord> = mutex.withLock {
+        runCatchingCancelSafe {
+            val session = requireUnlockedSessionLocked()
+            val (updatedWallet, key) = resolveOrDerivePrimaryCosignerKeyLocked(session.wallet)
+            if (updatedWallet != session.wallet) {
+                val saved = persistActiveWalletLocked(updatedWallet)
+                refreshDerivedStateLocked(saved)
+            }
+            key
+        }
+    }
+
+    /**
+     * Sign a QR pairing Response (`xslms1:r:...`) proving live possession of this phone's
+     * persisted HD index-0 key and binding to the invite's `network`, `sessionId`, and `initiatorPubkey`.
+     * When the invite requests a rotating keypool (`invite.effectivePoolSize > 1`) and this phone
+     * holds an HD master seed, derives `invite.effectivePoolSize` public keys in parallel and signs
+     * a v2 Proof-of-Possession binding the entire pool.
+     * Returns `(encodedPayload, localCosignerPubkeyBytes)`.
+     */
+    suspend fun createSignedPairingResponse(
+        invite: MultisigPairingCodec.Invite,
+        phoneLabel: String = "My Phone",
+        onPoolProgress: ((completed: Int, total: Int) -> Unit)? = null,
+    ): Result<Pair<String, ByteArray>> = runCatchingCancelSafe {
+        val (activeNetwork, key, masterSeedHex) = mutex.withLock {
+            val session = requireUnlockedSessionLocked()
+            val net = resolveActiveNetwork()
+            require(invite.network == net) {
+                "Network mismatch: invite is for ${invite.network.rpcName.uppercase()}, " +
+                    "but this phone is on ${net.rpcName.uppercase()}. Switch network first."
+            }
+            val (updatedWallet, k) = resolveOrDerivePrimaryCosignerKeyLocked(session.wallet)
+            if (updatedWallet != session.wallet) {
+                val saved = persistActiveWalletLocked(updatedWallet)
+                refreshDerivedStateLocked(saved)
+            }
+            Triple(net, k, updatedWallet.masterSeedHex)
+        }
+        val pk = key.pubkeyBytes()
+        require(!pk.contentEquals(invite.initiatorPubkey)) {
+            "This phone holds the exact same key as the PC wallet. Use a separate wallet on this phone for multisig security."
+        }
+        val wantPool = invite.effectivePoolSize
+        val extraPubkeys: List<ByteArray> = if (wantPool > 1 && !masterSeedHex.isNullOrBlank()) {
+            val seed = HexCodec.decodeStrict(masterSeedHex.trim())
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    val derived = ScrupleHd.deriveMultisigPubkeyPool(
+                        masterSeed64 = seed,
+                        account = invite.account,
+                        startIndex = 1L,
+                        count = wantPool - 1,
+                        backend = sqisignBackend,
+                        onProgress = onPoolProgress,
+                    )
+                    derived
+                }
+            } finally {
+                Arrays.fill(seed, 0)
+            }
+        } else {
+            emptyList()
+        }
+        val popMsg = if (extraPubkeys.isEmpty()) {
+            MultisigPairingCodec.computeResponsePopMessage(
+                network = activeNetwork,
+                sessionId = invite.sessionId,
+                initiatorPubkey = invite.initiatorPubkey,
+                cosignerPubkey = pk,
+            )
+        } else {
+            MultisigPairingCodec.computeResponsePopMessageV2(
+                network = activeNetwork,
+                sessionId = invite.sessionId,
+                initiatorPubkey = invite.initiatorPubkey,
+                cosignerPubkey = pk,
+                extraPubkeys = extraPubkeys,
+            )
+        }
+        val sk = key.secretKeyBytes()
+        val popSig = try {
+            sqisignBackend.sign(sk, popMsg)
+        } finally {
+            Arrays.fill(sk, 0)
+        }
+        val cleanLabel = MultisigPairingCodec.sanitizeLabelForWire(phoneLabel, "My Phone")
+        val response = MultisigPairingCodec.Response(
+            network = activeNetwork,
+            sessionId = invite.sessionId.copyOf(),
+            cosignerRole = CosignerRole.PHONE,
+            cosignerLabel = cleanLabel,
+            cosignerPubkey = pk,
+            popSig = popSig,
+            extraPubkeys = extraPubkeys,
+        )
+        MultisigPairingCodec.encodeResponse(response) to pk
+    }
+
+    /**
+     * Sign a standalone Key Share (`xslms1:k:...`) for sharing this phone's key into a 3/5 or
+     * existing multisig setup. Returns `(encodedPayload, localCosignerPubkeyBytes)`.
+     */
+    suspend fun createSignedKeyShare(
+        phoneLabel: String = "My Phone",
+    ): Result<Pair<String, ByteArray>> = mutex.withLock {
+        runCatchingCancelSafe {
+            val session = requireUnlockedSessionLocked()
+            val activeNetwork = resolveActiveNetwork()
+            val (updatedWallet, key) = resolveOrDerivePrimaryCosignerKeyLocked(session.wallet)
+            if (updatedWallet != session.wallet) {
+                val saved = persistActiveWalletLocked(updatedWallet)
+                refreshDerivedStateLocked(saved)
+            }
+            val pk = key.pubkeyBytes()
+            val popMsg = MultisigPairingCodec.computeKeySharePopMessage(
+                network = activeNetwork,
+                cosignerPubkey = pk,
+            )
+            val sk = key.secretKeyBytes()
+            val popSig = try {
+                sqisignBackend.sign(sk, popMsg)
+            } finally {
+                Arrays.fill(sk, 0)
+            }
+            val cleanLabel = MultisigPairingCodec.sanitizeLabelForWire(phoneLabel, "My Phone")
+            val share = MultisigPairingCodec.KeyShare(
+                network = activeNetwork,
+                cosignerRole = CosignerRole.PHONE,
+                cosignerLabel = cleanLabel,
+                cosignerPubkey = pk,
+                popSig = popSig,
+            )
+            MultisigPairingCodec.encodeKeyShare(share) to pk
+        }
+    }
+
+    /** Validate and persist a [SavedMultisigVault] into the active wallet file (encrypted if wallet is encrypted). */
+    suspend fun saveMultisigVault(vault: SavedMultisigVault): Result<SavedMultisigVault> = mutex.withLock {
+        runCatchingCancelSafe {
+            val session = requireUnlockedSessionLocked()
+            val normalized = vault.validatedNormalized()
+            val nextVaults = session.wallet.multisigVaults
+                .filterNot { it.id.equals(normalized.id, ignoreCase = true) } + normalized
+            val updatedWallet = session.wallet.copy(multisigVaults = nextVaults)
+            val saved = persistActiveWalletLocked(updatedWallet)
+            refreshDerivedStateLocked(saved)
+            normalized
+        }
+    }
+
+    /** Delete a persisted [SavedMultisigVault] by its 64-hex `id` (`addr_hash`) from the active wallet. */
+    suspend fun deleteMultisigVault(vaultId: String): Result<Boolean> = mutex.withLock {
+        runCatchingCancelSafe {
+            val session = requireUnlockedSessionLocked()
+            val remaining = session.wallet.multisigVaults
+                .filterNot { it.id.equals(vaultId, ignoreCase = true) }
+            val removed = remaining.size != session.wallet.multisigVaults.size
+            if (removed) {
+                val updatedWallet = session.wallet.copy(multisigVaults = remaining)
+                val saved = persistActiveWalletLocked(updatedWallet)
+                refreshDerivedStateLocked(saved)
+            }
+            removed
+        }
+    }
+
+    /** Encode a saved vault as a standalone `xslms1:v:...` QR payload (`session_id = [0; 8]`). */
+    fun encodeSavedVaultQr(vault: SavedMultisigVault, includeBackupReserve: Boolean = false): Result<String> = runCatching {
+        val normalized = vault.validatedNormalized()
+        val network = resolveActiveNetwork()
+        val payload = MultisigPairingCodec.FinalVault(
+            network = network,
+            sessionId = ByteArray(MultisigPairingCodec.SESSION_ID_LEN),
+            threshold = normalized.threshold,
+            vaultName = MultisigPairingCodec.sanitizeLabelForWire(normalized.name, "Shared Vault"),
+            account = normalized.account,
+            cosigners = normalized.cosigners.map { c ->
+                val pool = c.decodePubkeyPool()
+                val reserve = if (includeBackupReserve) c.decodeBackupReserve() else emptyList()
+                MultisigPairingCodec.FinalCosigner(
+                    role = c.role,
+                    label = MultisigPairingCodec.sanitizeLabelForWire(c.label, c.role.displayName),
+                    pubkey = pool[0],
+                    extraPubkeys = pool.drop(1),
+                    backupReserve = reserve,
+                )
+            },
+        )
+        MultisigPairingCodec.encodeFinalVault(payload)
+    }
+
+    /** Export a self-verifying zero-secret `.scruple-vault.json` public vault config backup. */
+    fun exportVaultBackupJson(vault: SavedMultisigVault): Result<String> = runCatching {
+        val network = resolveActiveNetwork()
+        val cfg = VaultBackupConfig.fromVault(network, vault)
+        VaultBackupConfig.encodeJson(cfg)
+    }
+
+    /** Parse, validate (checksum + network + security code), and save a `.scruple-vault.json` backup. */
+    suspend fun importVaultBackupJson(rawJson: String): Result<SavedMultisigVault> = runCatchingCancelSafe {
+        val network = resolveActiveNetwork()
+        val cfg = VaultBackupConfig.decodeJson(rawJson)
+        val validated = cfg.intoValidatedVault(network)
+        saveMultisigVault(validated).getOrThrow()
+    }
+
+    /** Persist a manually-rotated next receive index (`even`) on a saved multisig vault. */
+    suspend fun advanceVaultReceiveIndex(vaultId: String, nextEvenIndex: Int): Result<SavedMultisigVault> =
+        mutex.withLock {
+            runCatchingCancelSafe {
+                val session = requireUnlockedSessionLocked()
+                val target = session.wallet.multisigVaults.firstOrNull {
+                    it.id.equals(vaultId, ignoreCase = true)
+                } ?: throw IllegalArgumentException("Vault not found")
+                val cleanIdx = (nextEvenIndex and 1.inv()).coerceIn(0, (target.poolSize() - 1).coerceAtLeast(0))
+                val updatedVault = target.copy(nextReceiveIndex = cleanIdx.toLong())
+                val nextVaults = session.wallet.multisigVaults.map {
+                    if (it.id.equals(vaultId, ignoreCase = true)) updatedVault else it
+                }
+                val saved = persistActiveWalletLocked(session.wallet.copy(multisigVaults = nextVaults))
+                refreshDerivedStateLocked(saved)
+                updatedVault
+            }
+        }
+
+    /**
+     * Recover a complete multisig vault purely from all N 24-word seed phrases (no config file
+     * needed!), scanning the active node for used addresses and saving the recovered vault.
+     */
+    suspend fun recoverVaultFromAllMnemonics(
+        name: String,
+        threshold: Int,
+        account: Long,
+        cosignerPhrases: List<Triple<String, CosignerRole, String>>,
+        minPoolSize: Int = VaultCosigner.DEFAULT_VAULT_POOL_SIZE,
+    ): Result<Triple<SavedMultisigVault, Int?, Int>> = runCatchingCancelSafe {
+        val rpc = runCatching { requireActiveRpcClient() }.getOrNull()
+        val (vault, highestUsed, usedCount) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            MultisigBuilder.recoverVaultFromMnemonics(
+                name = name,
+                threshold = threshold,
+                account = account,
+                cosignerPhrases = cosignerPhrases,
+                minPoolSize = minPoolSize,
+                backend = sqisignBackend,
+            ) { batchHashes ->
+                if (rpc == null) {
+                    emptySet()
+                } else {
+                    val used = HashSet<String>()
+                    for (chunk in batchHashes.chunked(900)) {
+                        rpc.getUtxos(chunk).getOrNull().orEmpty().forEach { u ->
+                            used.add(HexCodec.encode(u.utxo.output.addrHash).lowercase())
+                        }
+                        rpc.getAddressHistory(chunk, includeMempool = true, limit = 1000, offset = 0)
+                            .getOrNull().orEmpty().forEach { entry ->
+                                entry.walletOutputs.forEach { used.add(it.addrHash.lowercase()) }
+                                entry.walletInputs.forEach { used.add(it.addrHash.lowercase()) }
+                            }
+                    }
+                    used
+                }
+            }
+        }
+        val saved = saveMultisigVault(vault).getOrThrow()
+        Triple(saved, highestUsed, usedCount)
+    }
+
+    /** Emergency volatile-RAM cosigning of [partial] using a 24-word Paper Backup phrase. */
+    suspend fun signPartialTxWithEphemeralMnemonic(
+        partial: PartialTx,
+        phrase: String,
+        vault: SavedMultisigVault,
+    ): Result<Pair<PartialTx, Int>> = runCatchingCancelSafe {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            MultisigBuilder.signWithEphemeralMnemonic(partial, phrase, vault, sqisignBackend)
+        }
+    }
+
+    /** Return this wallet's decrypted 24-word mnemonic phrase (if stored) for local-seed vault recovery. */
+    suspend fun getLocalRecoveryMnemonicOrNull(): String? = mutex.withLock {
+        val session = unlockedSession ?: return@withLock null
+        val entropyHex = session.wallet.mnemonicEntropyHex?.takeIf { it.isNotBlank() } ?: return@withLock null
+        runCatching {
+            val entropy = HexCodec.decodeStrict(entropyHex)
+            try {
+                Bip39.fromEntropy(entropy)
+            } finally {
+                Arrays.fill(entropy, 0)
+            }
+        }.getOrNull()
+    }
+
+    private fun resolveOrDerivePrimaryCosignerKeyLocked(wallet: WalletData): Pair<WalletData, KeyRecord> {
+        if (wallet.isHd) {
+            wallet.keys.firstOrNull { it.index == 0L }?.let { return wallet to it }
+            val key0 = WalletManager.deriveKeyAt(wallet, 0L, sqisignBackend)
+            val nextRecv = maxOf(wallet.nextReceiveIndex, 2L)
+            val updated = wallet.copy(
+                keys = listOf(key0) + wallet.keys,
+                nextReceiveIndex = nextRecv,
+                nextIndex = maxOf(wallet.nextIndex, nextRecv),
+            )
+            return updated to key0
+        }
+        wallet.keys.firstOrNull()?.let { return wallet to it }
+        return WalletManager.nextReceiveAddress(wallet, sqisignBackend)
+    }
 
     /** Derive a canonical sorted M-of-N SQIsign multisig descriptor (`N <= 15`). */
     fun createMultisigVault(threshold: Int, pubkeyHexes: List<String>): Result<MultisigConfig> =
@@ -1006,9 +1340,225 @@ class WalletRepository(
         runCatchingCancelSafe {
             config.validate()
             val rpc = requireActiveRpcClient()
-            val hashHex = HexCodec.encode(config.addrHash())
-            rpc.getUtxos(listOf(hashHex)).getOrThrow().map { it.toCore() }
+            val addrHash = config.addrHash()
+            val hashHex = HexCodec.encode(addrHash).lowercase()
+            rpc.getUtxos(listOf(hashHex))
+                .getOrThrow()
+                .map { it.toCore() }
+                .filter {
+                    it.utxo.output.addrVersion == ScrupleConstants.ADDR_VERSION_MULTISIG_SQISIGN_L1 &&
+                        it.utxo.output.addrHash.contentEquals(addrHash)
+                }
         }
+
+    /**
+     * Fetch confirmed UTXOs, unconfirmed mempool incoming/outgoing activity, ever-used address
+     * hashes, and recent vault transaction history across ALL active addresses of [vault].
+     */
+    suspend fun fetchSavedVaultBalance(vault: SavedMultisigVault): Result<VaultBalanceSnapshot> =
+        runCatchingCancelSafe {
+            val normalized = vault.validatedNormalized()
+            val allDescs = normalized.allDescriptorsUpTo(normalized.poolSize())
+            val hashHexList = allDescs.map { HexCodec.encode(it.second).lowercase() }
+            fetchMultisigBalanceForHashes(hashHexList)
+        }
+
+    /**
+     * Fetch confirmed UTXOs AND unconfirmed mempool incoming/outgoing activity for a single `xsl2:`
+     * multisig descriptor so fresh 0-conf deposits and confirmed balances both appear immediately.
+     */
+    suspend fun fetchMultisigVaultBalance(config: MultisigConfig): Result<VaultBalanceSnapshot> =
+        runCatchingCancelSafe {
+            config.validate()
+            val hashHex = HexCodec.encode(config.addrHash()).lowercase()
+            fetchMultisigBalanceForHashes(listOf(hashHex))
+        }
+
+    private suspend fun fetchMultisigBalanceForHashes(
+        hashHexList: List<String>,
+    ): VaultBalanceSnapshot {
+        val rpc = requireActiveRpcClient()
+        val wantedSet = hashHexList.map { it.lowercase() }.toHashSet()
+        if (wantedSet.isEmpty()) return VaultBalanceSnapshot()
+
+        val utxos = ArrayList<SpendableUtxo>()
+        val history = ArrayList<AddressHistoryEntryDto>()
+        val seenTxids = HashSet<String>()
+
+        for (chunk in hashHexList.chunked(900)) {
+            val chunkUtxos = rpc.getUtxos(chunk)
+                .getOrThrow()
+                .map { it.toCore() }
+                .filter {
+                    it.utxo.output.addrVersion == ScrupleConstants.ADDR_VERSION_MULTISIG_SQISIGN_L1 &&
+                        HexCodec.encode(it.utxo.output.addrHash).lowercase() in wantedSet
+                }
+            utxos.addAll(chunkUtxos)
+        }
+        val utxoMap = utxos.associate { it.outpoint to it.utxo }
+
+        var historyFailed = false
+        for (chunk in hashHexList.chunked(900)) {
+            val res = rpc.getAddressHistory(
+                addrHashes = chunk,
+                includeMempool = true,
+                limit = 100,
+                offset = 0,
+            )
+            val rows = res.getOrNull()
+            if (rows == null) {
+                historyFailed = true
+                break
+            }
+            for (r in rows) {
+                if (seenTxids.add(r.txid.lowercase())) {
+                    history.add(r)
+                }
+            }
+        }
+        if (historyFailed) {
+            val mempool = rpc.getMempool().getOrNull()
+            val txs = mempool?.txs.orEmpty()
+            var fetchedCount = 0
+            for (entry in txs) {
+                val txidLower = entry.txid.trim().lowercase()
+                if (txidLower.isEmpty() || !seenTxids.add(txidLower)) continue
+                val detail = mempoolTxCache[txidLower] ?: run {
+                    if (fetchedCount >= MAX_UNCACHED_MEMPOOL_GET_TX) return@run null
+                    fetchedCount++
+                    rpc.getTx(txidLower).getOrNull()?.also { mempoolTxCache[txidLower] = it }
+                } ?: continue
+                txDetailToUnconfirmedHistoryEntry(detail, wantedSet, utxoMap)?.let {
+                    history.add(it)
+                }
+            }
+        }
+
+        // Sort: mempool (blockHeight == null) first, then confirmed newest-to-oldest.
+        history.sortWith(
+            compareByDescending<AddressHistoryEntryDto> { it.blockHeight == null }
+                .thenByDescending { it.blockHeight ?: Long.MAX_VALUE }
+                .thenBy { it.txid }
+        )
+
+        val usedHashes = HashSet<String>()
+        for (u in utxos) {
+            usedHashes.add(HexCodec.encode(u.utxo.output.addrHash).lowercase())
+        }
+        for (entry in history) {
+            for (o in entry.walletOutputs) {
+                val h = o.addrHash.lowercase()
+                if (h in wantedSet) usedHashes.add(h)
+            }
+            for (i in entry.walletInputs) {
+                val h = i.addrHash.lowercase()
+                if (h in wantedSet) usedHashes.add(h)
+            }
+        }
+
+        val pendingSpentOutpoints = HashSet<OutPoint>()
+        var unconfirmedIncoming = 0L
+        var pendingNetOut = 0L
+        for (entry in history) {
+            if (entry.blockHeight != null) continue
+            var entrySpent = 0L
+            for (inp in entry.walletInputs) {
+                if (inp.addrHash.lowercase() in wantedSet) {
+                    val op = OutPoint(inp.outpoint.height, inp.outpoint.txIndex, inp.outpoint.outIndex)
+                    if (pendingSpentOutpoints.add(op)) {
+                        entrySpent = FeeEstimator.saturatingAddU64(entrySpent, inp.amount)
+                    }
+                }
+            }
+            var entryOut = 0L
+            for (out in entry.walletOutputs) {
+                if (out.addrHash.lowercase() in wantedSet && out.amount > 0L) {
+                    entryOut = FeeEstimator.saturatingAddU64(entryOut, out.amount)
+                }
+            }
+            unconfirmedIncoming = FeeEstimator.saturatingAddU64(unconfirmedIncoming, entryOut)
+            if (entrySpent > 0L) {
+                val netOut = (entrySpent - entryOut).coerceAtLeast(0L)
+                pendingNetOut = FeeEstimator.saturatingAddU64(pendingNetOut, netOut)
+            }
+        }
+
+        var mature = 0L
+        var immature = 0L
+        val spendableUtxos = ArrayList<SpendableUtxo>(utxos.size)
+        for (u in utxos) {
+            if (u.outpoint in pendingSpentOutpoints) continue
+            val amt = u.utxo.output.amount
+            if (u.mature) {
+                mature = FeeEstimator.saturatingAddU64(mature, amt)
+            } else {
+                immature = FeeEstimator.saturatingAddU64(immature, amt)
+            }
+            spendableUtxos.add(u)
+        }
+
+        return VaultBalanceSnapshot(
+            matureGrains = mature,
+            immatureGrains = immature,
+            unconfirmedIncomingGrains = unconfirmedIncoming,
+            pendingOutgoingGrains = pendingNetOut,
+            utxoCount = spendableUtxos.size,
+            utxos = spendableUtxos,
+            recentActivity = history.take(50),
+            usedAddrHashes = usedHashes,
+        )
+    }
+
+    /** Propose an unsigned [PartialTx] spending across all active rotating addresses of [vault]. */
+    suspend fun proposeSavedVaultTx(
+        vault: SavedMultisigVault,
+        recipientAddress: String,
+        amount: Long?,
+        feeRateGrainsPerByte: Long,
+        usedAddrHashes: Set<String> = emptySet(),
+        feeOverride: Long? = null,
+        selectedOutpoints: Set<OutPoint>? = null,
+        explicitUtxos: List<SpendableUtxo>? = null,
+    ): Result<Pair<PartialTx, TxBuildPreview>> = runCatchingCancelSafe {
+        val normalized = vault.validatedNormalized()
+        if (!normalized.isRotating()) {
+            return@runCatchingCancelSafe proposeMultisigTx(
+                config = normalized.toMultisigConfig(),
+                recipientAddress = recipientAddress,
+                amount = amount,
+                feeRateGrainsPerByte = feeRateGrainsPerByte,
+                feeOverride = feeOverride,
+                selectedOutpoints = selectedOutpoints,
+                explicitUtxos = explicitUtxos,
+            ).getOrThrow()
+        }
+        val network = resolveActiveNetwork()
+        val parsed = AddressCodec.parseAddressForNetwork(recipientAddress, network)
+        val snap = if (explicitUtxos != null) null else fetchSavedVaultBalance(normalized).getOrThrow()
+        val utxos = explicitUtxos ?: snap!!.utxos
+        val effectiveUsed = usedAddrHashes + (snap?.usedAddrHashes.orEmpty())
+        val maturePairs = utxos.filter { it.mature }.map { it.outpoint to it.utxo }
+        val spendable = if (selectedOutpoints != null) {
+            resolveSelectedUtxos(maturePairs, selectedOutpoints)
+        } else {
+            maturePairs
+        }
+        val allDescs = normalized.allDescriptorsUpTo(normalized.poolSize())
+        val descMap = allDescs.associate { HexCodec.encode(it.second).lowercase() to it.third }
+        val changeIdx = normalized.nextUnusedChangeIndex(effectiveUsed)
+        val changeHash = normalized.addrHashAt(changeIdx)
+        MultisigBuilder.proposeMultiWithFeeRate(
+            descriptorsByHashHex = descMap,
+            changeAddrHash = changeHash,
+            spendable = spendable,
+            recipientVersion = parsed.version,
+            recipientHash = parsed.hash,
+            amount = amount,
+            feeRateGrainsPerByte = feeRateGrainsPerByte,
+            feeOverride = feeOverride,
+            explicitCoinControl = selectedOutpoints != null,
+        )
+    }
 
     /** Propose an unsigned [PartialTx] spending from an `xsl2:` multisig vault with exact byte-rate fee. */
     suspend fun proposeMultisigTx(
@@ -1058,10 +1608,52 @@ class WalletRepository(
     fun multisigSignatureProgress(partial: PartialTx): Result<List<MultisigSignatureProgress>> =
         runCatching { MultisigBuilder.signatureProgress(partial, sqisignBackend) }
 
+    /** Return lowercase hex pubkeys that hold a verified signature over [partial]'s sighash. */
+    fun validPartialTxSignerPubkeys(partial: PartialTx): Set<String> = runCatching {
+        val sh = MultisigBuilder.sighash(partial)
+        val out = LinkedHashSet<String>()
+        for (ps in partial.signatures) {
+            val pk = runCatching { HexCodec.decodeStrict(ps.pubkeyHex.trim()) }.getOrNull() ?: continue
+            val sig = runCatching { HexCodec.decodeStrict(ps.sigHex.trim()) }.getOrNull() ?: continue
+            if (pk.size == ScrupleConstants.PK_LEN &&
+                sig.size == ScrupleConstants.SIG_LEN &&
+                sqisignBackend.verify(pk, sh, sig)
+            ) {
+                out.add(HexCodec.encode(pk))
+            }
+        }
+        out
+    }.getOrDefault(emptySet())
+
     fun encodePartialTxJson(partial: PartialTx): String = MultisigBuilder.encodePartialTxJson(partial)
+
+    fun encodePartialTxQr(partial: PartialTx): Result<String> = runCatching {
+        val network = _state.value.activeNetwork
+        MultisigPairingCodec.encodeCosignRequest(
+            MultisigPairingCodec.CosignRequest(network = network, partialTx = partial),
+        )
+    }
 
     fun decodePartialTxJson(rawJson: String): Result<PartialTx> =
         runCatching { MultisigBuilder.decodePartialTxJson(rawJson) }
+
+    /** Decode either a compact `xslms1:p:...` QR cosign payload (enforcing active network) or raw PartialTx JSON. */
+    fun decodePartialTxInput(raw: String): Result<PartialTx> = runCatching {
+        val trimmed = raw.trim()
+        require(trimmed.isNotEmpty()) { "Empty cosign request" }
+        if (MultisigPairingCodec.isPairingPayload(trimmed)) {
+            val msg = MultisigPairingCodec.decode(trimmed)
+            val req = msg as? MultisigPairingCodec.CosignRequest
+                ?: throw IllegalArgumentException("QR code is not a vault spend cosign request (xslms1:p:)")
+            val activeNet = _state.value.activeNetwork
+            require(req.network == activeNet) {
+                "Wrong network: QR is for ${req.network.name}, but this phone is on ${activeNet.name}. Switch network first."
+            }
+            req.partialTx
+        } else {
+            MultisigBuilder.decodePartialTxJson(trimmed)
+        }
+    }
 
     /** Verify threshold signatures, assemble the canonical [Transaction], and broadcast via `submit_tx`. */
     suspend fun finalizeAndBroadcastPartialTx(

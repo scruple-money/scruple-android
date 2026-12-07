@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Lock
@@ -159,6 +160,10 @@ fun WalletOnboardingContent(
             WalletSheetMode.BACKUP -> BackupMnemonicSection(
                 onboarding = onboarding,
                 onConfirmed = actions::onBackupConfirmed,
+            )
+            WalletSheetMode.VIEW_SEED_PHRASE -> ViewRecoveryPhraseSection(
+                onboarding = onboarding,
+                onDismiss = onDismiss,
             )
             WalletSheetMode.RECOVER -> RecoverWalletSection(
                 onboarding = onboarding,
@@ -311,6 +316,12 @@ private fun WalletSwitcherSection(
     if (activeWallet != null) {
         SectionHeader(title = "Active Wallet Actions")
         ScrupleCard(contentPadding = PaddingValues(0.dp)) {
+            WalletActionRow(
+                icon = Icons.Outlined.Key,
+                label = "Back Up Recovery Phrase",
+                onClick = actions::onOpenRecoveryPhraseBackup,
+            )
+            HorizontalDivider(color = semantic.hairline, modifier = Modifier.padding(horizontal = 14.dp))
             WalletActionRow(
                 icon = Icons.Outlined.Refresh,
                 label = "Rescan UTXOs (gap limit 20)",
@@ -856,6 +867,145 @@ private fun BackupMnemonicSection(
             .height(50.dp),
     ) {
         Text("I've Saved My Phrase")
+    }
+}
+
+@Composable
+private fun ViewRecoveryPhraseSection(
+    onboarding: WalletOnboardingUiState,
+    onDismiss: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    var revealed by remember(onboarding.backupWalletName, onboarding.backupWords) { mutableStateOf(false) }
+
+    SheetHeaderRow(
+        title = "Back Up Recovery Phrase",
+        subtitle = onboarding.backupWalletName.takeIf { it.isNotBlank() }?.let { "Wallet: $it" },
+        onDismiss = onDismiss,
+    )
+
+    ScrupleCard(
+        containerColor = semantic.warning.copy(alpha = ScrupleColors.BadgeTintAlpha),
+        borderColor = semantic.warning.copy(alpha = 0.35f),
+        contentPadding = PaddingValues(12.dp),
+    ) {
+        Text(
+            text = "Never share these 24 words or take a photo of them. Anyone with these words can spend your funds. Clipboard copy is disabled.",
+            style = MaterialTheme.typography.bodySmall,
+            color = semantic.warning,
+        )
+    }
+
+    if (onboarding.backupWords.isEmpty()) {
+        ScrupleCard(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            borderColor = semantic.hairline,
+            contentPadding = PaddingValues(16.dp),
+        ) {
+            Text(
+                text = onboarding.backupPhraseUnavailableReason
+                    ?: "This wallet does not have a stored recovery phrase (it may be a legacy non-HD wallet or created before phrase backup storage was enabled). Use your original paper backup or export wallet.json from the Wallets menu.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    } else if (!revealed) {
+        ScrupleCard(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            borderColor = semantic.hairline,
+            contentPadding = PaddingValues(20.dp),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.VisibilityOff,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(32.dp),
+                )
+                Text(
+                    text = "Phrase hidden for privacy",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "Make sure nobody is looking at your screen, then tap below to reveal all 24 words and write them down on paper.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    onClick = { revealed = true },
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Icon(Icons.Outlined.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text("Reveal 24-Word Phrase")
+                }
+            }
+        }
+    } else {
+        val wordCount = onboarding.backupWords.size
+        val rows = (wordCount + 1) / 2
+        ScrupleCard(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            borderColor = semantic.hairline,
+            contentPadding = PaddingValues(14.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (row in 0 until rows) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+                    ) {
+                        val leftIdx = row
+                        val rightIdx = row + rows
+                        MnemonicWordCell(
+                            number = leftIdx + 1,
+                            word = onboarding.backupWords.getOrNull(leftIdx).orEmpty(),
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (rightIdx < wordCount) {
+                            MnemonicWordCell(
+                                number = rightIdx + 1,
+                                word = onboarding.backupWords.getOrNull(rightIdx).orEmpty(),
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        OutlinedButton(
+            onClick = { revealed = false },
+            shape = CircleShape,
+            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp),
+        ) {
+            Icon(Icons.Outlined.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.size(8.dp))
+            Text("Hide Phrase")
+        }
+    }
+
+    Button(
+        onClick = onDismiss,
+        shape = CircleShape,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp),
+    ) {
+        Text("Done")
     }
 }
 

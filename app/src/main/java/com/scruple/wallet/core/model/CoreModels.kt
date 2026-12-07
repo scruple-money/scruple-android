@@ -4,6 +4,7 @@ import com.scruple.wallet.core.codec.HexCodec
 import com.scruple.wallet.core.codec.ProtocolCodec
 import com.scruple.wallet.core.codec.compareUnsignedBytes
 import com.scruple.wallet.core.crypto.AddressCodec
+import com.scruple.wallet.core.crypto.Bip39
 import com.scruple.wallet.core.crypto.Blake3
 import com.scruple.wallet.core.params.Network
 import com.scruple.wallet.core.params.ScrupleConstants
@@ -484,6 +485,8 @@ data class WalletFileEnvelope(
 data class WalletData(
     @SerialName("master_seed_hex")
     val masterSeedHex: String? = null,
+    @SerialName("mnemonic_entropy_hex")
+    val mnemonicEntropyHex: String? = null,
     @SerialName("next_index")
     val nextIndex: Long = 0L,
     @SerialName("next_receive_index")
@@ -502,6 +505,8 @@ data class WalletData(
     val pendingTxRaw: Map<String, String> = emptyMap(),
     @SerialName("tx_statuses")
     val txStatuses: Map<String, String> = emptyMap(),
+    @SerialName("multisig_vaults")
+    val multisigVaults: List<SavedMultisigVault> = emptyList(),
 ) {
     val isHd: Boolean get() = masterSeedHex != null
 
@@ -510,6 +515,20 @@ data class WalletData(
         val raw = HexCodec.decodeStrict(hex)
         require(raw.size == 64) { "master_seed_hex must decode to 64 bytes" }
         return raw
+    }
+
+    /**
+     * Reconstruct the BIP-39 recovery phrase words from persisted [mnemonicEntropyHex], or `null`
+     * for legacy wallets that predate recovery-phrase storage.
+     */
+    fun recoveryMnemonicWords(): List<String>? {
+        val hex = mnemonicEntropyHex?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val entropy = HexCodec.decodeStrict(hex)
+        return try {
+            Bip39.fromEntropy(entropy).split(' ')
+        } finally {
+            java.util.Arrays.fill(entropy, 0)
+        }
     }
 
     fun addressHashes(): List<ByteArray> = keys.map { it.addrHashBytes() }
@@ -539,6 +558,16 @@ data class WalletData(
      */
     fun validateAndNormalize(): WalletData {
         decodeMasterSeed()
+        mnemonicEntropyHex?.trim()?.takeIf { it.isNotEmpty() }?.let { hex ->
+            val entropy = HexCodec.decodeStrict(hex)
+            try {
+                require(entropy.size in setOf(16, 20, 24, 28, 32)) {
+                    "mnemonic_entropy_hex must decode to 16, 20, 24, 28, or 32 bytes"
+                }
+            } finally {
+                java.util.Arrays.fill(entropy, 0)
+            }
+        }
         keys.forEachIndexed { i, rec ->
             val pk = try {
                 rec.pubkeyBytes()
@@ -597,10 +626,19 @@ data class WalletData(
             }
         }
 
+        val normalizedVaults = multisigVaults.mapIndexed { i, vault ->
+            try {
+                vault.validatedNormalized()
+            } catch (e: Exception) {
+                throw IllegalArgumentException("corrupt wallet multisig_vaults[$i]: ${e.message}", e)
+            }
+        }
+
         return copy(
             nextIndex = nextIdx,
             nextReceiveIndex = nextRecv,
             nextChangeIndex = nextChg,
+            multisigVaults = normalizedVaults,
         )
     }
 
@@ -626,6 +664,383 @@ data class WalletData(
             } else {
                 trimmed
             }
+        }
+    }
+}
+
+/**
+ * Role of a cosigner key in a persisted Scruple multisig vault (`scruple/src/wallet.rs`).
+ */
+@Serializable
+enum class CosignerRole(val wireId: Int, val displayName: String) {
+    @SerialName("desktop")
+    DESKTOP(0, "Desktop PC"),
+
+    @SerialName("phone")
+    PHONE(1, "Phone"),
+
+    @SerialName("offline_backup")
+    OFFLINE_BACKUP(2, "Paper Backup"),
+
+    @SerialName("other")
+    OTHER(3, "Other Device");
+
+    companion object {
+        fun fromWireId(id: Int): CosignerRole = entries.firstOrNull { it.wireId == id }
+            ?: throw IllegalArgumentException("Unsupported cosigner role wire id: $id")
+    }
+}
+
+/**
+ * Single cosigner metadata entry inside a persisted [SavedMultisigVault].
+ * Holds ONLY public key metadata — never private keys or seeds.
+ */
+@Serializable
+data class VaultCosigner(
+    val label: String,
+    val role: CosignerRole,
+    @SerialName("pubkey_hex")
+    val pubkeyHex: String,
+    @SerialName("pubkey_pool_b64")
+    val pubkeyPoolB64: String? = null,
+    @SerialName("backup_reserve_b64")
+    val backupReserveB64: String? = null,
+) {
+    fun pubkeyBytes(): ByteArray {
+        val raw = HexCodec.decodeStrict(pubkeyHex.trim())
+        require(raw.size == ScrupleConstants.PK_LEN) {
+            "cosigner pubkey must be ${ScrupleConstants.PK_LEN} bytes, got ${raw.size}"
+        }
+        return raw
+    }
+
+    fun decodePubkeyPool(): List<ByteArray> {
+        val pk0 = pubkeyBytes()
+        val b64 = pubkeyPoolB64?.trim()
+        if (b64.isNullOrEmpty()) return listOf(pk0)
+        val pool = unpackPubkeyPoolB64(b64)
+        require(pool.isNotEmpty()) { "cosigner pubkey_pool_b64 is empty" }
+        require(pool[0].contentEquals(pk0)) { "cosigner pubkey_pool_b64[0] does not match pubkey_hex" }
+        return pool
+    }
+
+    fun decodeBackupReserve(): List<ByteArray> {
+        val b64 = backupReserveB64?.trim()
+        if (b64.isNullOrEmpty()) return emptyList()
+        return unpackPubkeyPoolB64(b64)
+    }
+
+    fun poolSize(): Int = runCatching { decodePubkeyPool().size }.getOrDefault(1)
+
+    fun reserveSize(): Int = runCatching { decodeBackupReserve().size }.getOrDefault(0)
+
+    fun pubkeyAt(index: Int): ByteArray {
+        if (index == 0) return pubkeyBytes()
+        val pool = decodePubkeyPool()
+        require(index in pool.indices) {
+            "cosigner '$label' keypool index $index out of bounds (pool size ${pool.size})"
+        }
+        return pool[index]
+    }
+
+    companion object {
+        const val DEFAULT_VAULT_POOL_SIZE = 500
+        const val MAX_VAULT_POOL_SIZE = 20_000
+        const val DEFAULT_VAULT_GAP_LIMIT = 20
+
+        fun packPubkeyPoolB64(pubkeys: List<ByteArray>): String {
+            val raw = ByteArray(pubkeys.size * ScrupleConstants.PK_LEN)
+            for (i in pubkeys.indices) {
+                require(pubkeys[i].size == ScrupleConstants.PK_LEN) {
+                    "pubkey[$i] must be ${ScrupleConstants.PK_LEN} bytes"
+                }
+                System.arraycopy(pubkeys[i], 0, raw, i * ScrupleConstants.PK_LEN, ScrupleConstants.PK_LEN)
+            }
+            return com.scruple.wallet.core.crypto.MultisigPairingCodec.encodeBase64Url(raw)
+        }
+
+        fun unpackPubkeyPoolB64(b64: String): List<ByteArray> {
+            val raw = com.scruple.wallet.core.crypto.MultisigPairingCodec.decodeBase64UrlStrict(b64.trim())
+            require(raw.size % ScrupleConstants.PK_LEN == 0) {
+                "pubkey pool byte length ${raw.size} is not a multiple of ${ScrupleConstants.PK_LEN}"
+            }
+            val count = raw.size / ScrupleConstants.PK_LEN
+            require(count <= MAX_VAULT_POOL_SIZE) {
+                "pubkey pool count $count exceeds max $MAX_VAULT_POOL_SIZE"
+            }
+            val out = ArrayList<ByteArray>(count)
+            for (i in 0 until count) {
+                out.add(raw.copyOfRange(i * ScrupleConstants.PK_LEN, (i + 1) * ScrupleConstants.PK_LEN))
+            }
+            return out
+        }
+    }
+}
+
+/**
+ * Persisted cross-platform multisig vault record inside `wallet.json` (`multisig_vaults`).
+ * Matches `scruple/src/wallet.rs` byte-for-byte.
+ */
+@Serializable
+data class SavedMultisigVault(
+    val id: String,
+    val name: String,
+    val threshold: Int,
+    val cosigners: List<VaultCosigner>,
+    @SerialName("created_at")
+    val createdAt: Long = 0L,
+    val account: Long = 0L,
+    @SerialName("next_receive_index")
+    val nextReceiveIndex: Long = 0L,
+    @SerialName("next_change_index")
+    val nextChangeIndex: Long = 1L,
+) {
+    fun poolSize(): Int = cosigners.firstOrNull()?.poolSize() ?: 1
+
+    fun isRotating(): Boolean = poolSize() > 1
+
+    fun backupReserveSize(): Int =
+        cosigners.filter { it.role == CosignerRole.OFFLINE_BACKUP }
+            .minOfOrNull { it.reserveSize() }
+            ?: 0
+
+    fun toMultisigConfig(): MultisigConfig = descriptorAt(0)
+
+    fun descriptorAt(index: Int): MultisigConfig {
+        val pks = cosigners.map { it.pubkeyAt(index) }
+        return MultisigConfig.create(threshold = threshold, pubkeys = pks)
+    }
+
+    fun addrHash(): ByteArray = addrHashAt(0)
+
+    fun addrHashAt(index: Int): ByteArray = descriptorAt(index).addrHash()
+
+    fun legacyAddress(): String = legacyAddressAt(0)
+
+    fun legacyAddressAt(index: Int): String =
+        AddressCodec.formatLegacy(ScrupleConstants.ADDR_VERSION_MULTISIG_SQISIGN_L1, addrHashAt(index))
+
+    fun bech32mAddress(network: Network): String = bech32mAddressAt(network, 0)
+
+    fun bech32mAddressAt(network: Network, index: Int): String =
+        AddressCodec.formatBech32m(network, ScrupleConstants.ADDR_VERSION_MULTISIG_SQISIGN_L1, addrHashAt(index))
+
+    /** Decode each cosigner pool once and derive `(index, addrHash, MultisigConfig)` for `0 until limit`. */
+    fun allDescriptorsUpTo(limit: Int = poolSize()): List<Triple<Int, ByteArray, MultisigConfig>> {
+        val pools = cosigners.map { it.decodePubkeyPool() }
+        val cap = minOf(limit, pools.firstOrNull()?.size ?: 0)
+        val out = ArrayList<Triple<Int, ByteArray, MultisigConfig>>(cap)
+        for (idx in 0 until cap) {
+            val pks = pools.map { it[idx] }
+            val cfg = MultisigConfig.create(threshold = threshold, pubkeys = pks)
+            out.add(Triple(idx, cfg.addrHash(), cfg))
+        }
+        return out
+    }
+
+    /** Lowest unused even receive index (`>= nextReceiveIndex & ~1`). Returns `0` for legacy single-address vaults. */
+    fun nextUnusedReceiveIndex(usedHashHexes: Set<String>): Int {
+        val pool = poolSize()
+        if (pool <= 1) return 0
+        val pools = cosigners.map { it.decodePubkeyPool() }
+        val start = (nextReceiveIndex.toInt() and 1.inv()).coerceIn(0, (pool - 1) and 1.inv())
+        var idx = start
+        while (idx < pool) {
+            val cfg = MultisigConfig.create(threshold, pools.map { it[idx] })
+            val hex = HexCodec.encode(cfg.addrHash()).lowercase()
+            if (hex !in usedHashHexes) return idx
+            idx += 2
+        }
+        return (pool - 1) and 1.inv()
+    }
+
+    /** Lowest unused odd change index (`>= odd(nextChangeIndex)`). Returns `0` for legacy single-address vaults. */
+    fun nextUnusedChangeIndex(usedHashHexes: Set<String>): Int {
+        val pool = poolSize()
+        if (pool <= 1) return 0
+        val pools = cosigners.map { it.decodePubkeyPool() }
+        val base = nextChangeIndex.toInt().coerceAtLeast(1)
+        val start = if (base % 2 == 1) base else base + 1
+        var idx = start
+        while (idx < pool) {
+            val cfg = MultisigConfig.create(threshold, pools.map { it[idx] })
+            val hex = HexCodec.encode(cfg.addrHash()).lowercase()
+            if (hex !in usedHashHexes) return idx
+            idx += 2
+        }
+        return if (pool >= 2) ((pool - 1) or 1).coerceAtMost(pool - 1) else 0
+    }
+
+    /** Validate canonical ascending pubkey order, pool consistency, and matching `id`. */
+    fun validatedNormalized(): SavedMultisigVault {
+        require(cosigners.isNotEmpty() && cosigners.size <= ScrupleConstants.MAX_MULTISIG_KEYS) {
+            "cosigner count ${cosigners.size} out of range 1..=${ScrupleConstants.MAX_MULTISIG_KEYS}"
+        }
+        var expectedPoolLen: Int? = null
+        val normalizedCosigners = cosigners.map { c ->
+            val pool = c.decodePubkeyPool()
+            val reserve = c.decodeBackupReserve()
+            require(pool.size + reserve.size <= VaultCosigner.MAX_VAULT_POOL_SIZE) {
+                "cosigner pool + backup_reserve exceeds MAX_VAULT_POOL_SIZE"
+            }
+            if (expectedPoolLen == null) {
+                expectedPoolLen = pool.size
+            } else {
+                require(pool.size == expectedPoolLen) {
+                    "mismatched cosigner pool sizes (${pool.size} vs $expectedPoolLen)"
+                }
+            }
+            c.copy(pubkeyHex = HexCodec.encode(pool[0]))
+        }
+        val pks = normalizedCosigners.map { it.pubkeyBytes() }
+        val expectedHash = AddressCodec.multisigAddressHash(threshold, pks)
+        val expectedId = HexCodec.encode(expectedHash)
+        val cleanId = id.trim().lowercase()
+        require(cleanId == expectedId) {
+            "vault id '$id' does not match derived multisig addr_hash '$expectedId'"
+        }
+        return copy(
+            id = expectedId,
+            cosigners = normalizedCosigners,
+        )
+    }
+
+    companion object {
+        /** Build a canonical [SavedMultisigVault] sorting cosigners strictly ascending by index-0 pubkey bytes. */
+        fun create(
+            name: String,
+            threshold: Int,
+            cosigners: List<VaultCosigner>,
+            createdAt: Long = System.currentTimeMillis() / 1_000L,
+            account: Long = 0L,
+            nextReceiveIndex: Long = 0L,
+            nextChangeIndex: Long = 1L,
+        ): SavedMultisigVault {
+            val paired = cosigners.map { c ->
+                val pk = c.pubkeyBytes()
+                pk to c.copy(pubkeyHex = HexCodec.encode(pk))
+            }.sortedWith { a, b -> compareUnsignedBytes(a.first, b.first) }
+
+            val sortedPks = paired.map { it.first }
+            val hash = AddressCodec.multisigAddressHash(threshold, sortedPks)
+            val id = HexCodec.encode(hash)
+            val cleanName = name.trim().ifBlank { "$threshold-of-${paired.size} Vault" }
+            return SavedMultisigVault(
+                id = id,
+                name = cleanName,
+                threshold = threshold,
+                cosigners = paired.map { it.second },
+                createdAt = createdAt,
+                account = account,
+                nextReceiveIndex = nextReceiveIndex,
+                nextChangeIndex = nextChangeIndex,
+            ).validatedNormalized()
+        }
+    }
+}
+
+/**
+ * Self-verifying public vault configuration backup (`.scruple-vault.json`), byte-exact with
+ * Rust `scruple/src/wallet.rs::VaultBackupConfig`. Holds ZERO secrets.
+ */
+@Serializable
+data class VaultBackupConfig(
+    val format: String,
+    val network: String,
+    val vault: SavedMultisigVault,
+    @SerialName("security_code")
+    val securityCode: String,
+    @SerialName("checksum_hex")
+    val checksumHex: String,
+) {
+    fun intoValidatedVault(expectedNetwork: Network): SavedMultisigVault {
+        require(format == FORMAT_V1) {
+            "Unsupported vault backup format '$format' (expected '$FORMAT_V1')"
+        }
+        val cfgNet = parseNetworkName(network)
+        require(cfgNet == expectedNetwork) {
+            "Vault backup is for ${cfgNet.rpcName.uppercase()}, but active network is ${expectedNetwork.rpcName.uppercase()}"
+        }
+        val normalized = vault.validatedNormalized()
+        val expectedCode = com.scruple.wallet.core.crypto.MultisigPairingCodec.computeSecurityCode(
+            network = expectedNetwork,
+            threshold = normalized.threshold,
+            sortedPubkeys = normalized.cosigners.map { it.pubkeyBytes() },
+        )
+        require(securityCode.trim() == expectedCode) {
+            "Vault backup security code mismatch (got '$securityCode', expected '$expectedCode')"
+        }
+        val expectedChecksum = computeChecksum(expectedNetwork, normalized)
+        require(checksumHex.trim().equals(expectedChecksum, ignoreCase = true)) {
+            "Vault backup checksum mismatch (file corrupted or modified)"
+        }
+        return normalized
+    }
+
+    companion object {
+        const val FORMAT_V1 = "scruple-vault-config-v1"
+
+        @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+        private val backupJson = kotlinx.serialization.json.Json {
+            encodeDefaults = true
+            ignoreUnknownKeys = false
+            explicitNulls = false
+            prettyPrint = true
+            prettyPrintIndent = "  "
+        }
+
+        fun fromVault(network: Network, vault: SavedMultisigVault): VaultBackupConfig {
+            val normalized = vault.validatedNormalized()
+            val secCode = com.scruple.wallet.core.crypto.MultisigPairingCodec.computeSecurityCode(
+                network = network,
+                threshold = normalized.threshold,
+                sortedPubkeys = normalized.cosigners.map { it.pubkeyBytes() },
+            )
+            return VaultBackupConfig(
+                format = FORMAT_V1,
+                network = network.rpcName,
+                vault = normalized,
+                securityCode = secCode,
+                checksumHex = computeChecksum(network, normalized),
+            )
+        }
+
+        fun encodeJson(config: VaultBackupConfig): String =
+            backupJson.encodeToString(serializer(), config)
+
+        fun decodeJson(raw: String): VaultBackupConfig =
+            backupJson.decodeFromString(serializer(), raw.trim())
+
+        fun computeChecksum(network: Network, vault: SavedMultisigVault): String {
+            val normalized = vault.validatedNormalized()
+            val enc = com.scruple.wallet.core.codec.BinaryEncoder(1024)
+            enc.writeU8(com.scruple.wallet.core.crypto.MultisigPairingCodec.networkToWireByte(network))
+            enc.writeU8(normalized.threshold)
+            enc.writeU32Le(normalized.account)
+            enc.writeU32Le(normalized.cosigners.size.toLong())
+            enc.writeU32Le(normalized.poolSize().toLong())
+            for (c in normalized.cosigners) {
+                for (pk in c.decodePubkeyPool()) {
+                    enc.writeBytes(pk)
+                }
+                val reserve = c.decodeBackupReserve()
+                enc.writeU32Le(reserve.size.toLong())
+                for (pk in reserve) {
+                    enc.writeBytes(pk)
+                }
+            }
+            val digest = com.scruple.wallet.core.crypto.Blake3.domainHash(
+                "scruple-vault-backup-v1",
+                enc.toByteArray(),
+            )
+            return HexCodec.encode(digest)
+        }
+
+        private fun parseNetworkName(name: String): Network = when (name.trim().lowercase()) {
+            "mainnet" -> Network.MAINNET
+            "testnet" -> Network.TESTNET
+            "devnet" -> Network.DEVNET
+            else -> throw IllegalArgumentException("Unknown vault config network '$name'")
         }
     }
 }

@@ -24,6 +24,7 @@ class MinerControllerTest {
      */
     private class FakeRandomXHasher(
         private val hashDelayMs: Long = 0L,
+        private val headerMatcher: (ByteArray) -> Boolean = { true },
         private val winningNonceSelector: (seedHash: ByteArray, nonce: Long) -> Boolean,
     ) : RandomXHasher {
         val initCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
@@ -52,7 +53,7 @@ class MinerControllerTest {
             }
             val nonce = PowTarget.readNonceLe(input)
             val s = seed ?: ByteArray(32)
-            return if (winningNonceSelector(s, nonce)) {
+            return if (headerMatcher(input) && winningNonceSelector(s, nonce)) {
                 ByteArray(32) // 0x00..00 <= target
             } else {
                 ByteArray(32) { 0xff.toByte() } // 0xff..ff > target
@@ -282,7 +283,10 @@ class MinerControllerTest {
         // Only solve when mining height 3 (prevHash == 0x22..); height 2 (0x11..) never solves.
         val controller = MinerController(
             hasherFactory = {
-                FakeRandomXHasher(hashDelayMs = 2L) { _, nonce ->
+                FakeRandomXHasher(
+                    hashDelayMs = 2L,
+                    headerMatcher = { hdr -> hdr[1] == 0x22.toByte() },
+                ) { _, nonce ->
                     tipHeightRef.get() == 2L && nonce == 4L
                 }
             },

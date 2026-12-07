@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.util.Size as AndroidSize
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
@@ -11,6 +12,8 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -77,6 +80,7 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.scruple.wallet.core.crypto.MultisigPairingCodec
 import com.scruple.wallet.ui.theme.ScrupleColors
 import com.scruple.wallet.ui.theme.ScrupleRadius
 import com.scruple.wallet.ui.theme.ScrupleSpacing
@@ -93,6 +97,8 @@ fun QrScannerDialog(
     onScanned: (String) -> Unit,
     onDismiss: () -> Unit,
     autoRequestPermission: Boolean = true,
+    caption: String = "Scan Scruple QR code",
+    permissionRationale: String = "Grant camera access to scan Scruple addresses and vault pairing QR codes.",
 ) {
     val context = LocalContext.current
     var hasPermission by remember {
@@ -123,6 +129,7 @@ fun QrScannerDialog(
     ) {
         if (!hasPermission) {
             CameraPermissionFallbackView(
+                rationale = permissionRationale,
                 onRequestPermission = {
                     runCatching { permissionLauncher.launch(Manifest.permission.CAMERA) }
                 },
@@ -130,6 +137,7 @@ fun QrScannerDialog(
             )
         } else {
             CameraXQrScannerView(
+                caption = caption,
                 onScanned = onScanned,
                 onDismiss = onDismiss,
             )
@@ -139,6 +147,7 @@ fun QrScannerDialog(
 
 @Composable
 private fun CameraPermissionFallbackView(
+    rationale: String,
     onRequestPermission: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -198,7 +207,7 @@ private fun CameraPermissionFallbackView(
                 )
 
                 Text(
-                    text = "Grant camera access to scan Scruple addresses and payment QR codes directly into Send.",
+                    text = rationale,
                     style = MaterialTheme.typography.bodyMedium,
                     color = ScrupleColors.DarkOnSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -232,6 +241,7 @@ private fun CameraPermissionFallbackView(
 
 @Composable
 private fun CameraXQrScannerView(
+    caption: String,
     onScanned: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -242,12 +252,14 @@ private fun CameraXQrScannerView(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val delivered = remember { AtomicBoolean(false) }
+    val chunkAssembler = remember { MultisigPairingCodec.ChunkedQrAssembler() }
 
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var hasFlash by remember { mutableStateOf(false) }
     var torchEnabled by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
+    var chunkProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     val reader = remember {
         MultiFormatReader().apply {
@@ -291,7 +303,17 @@ private fun CameraXQrScannerView(
                                 it.setSurfaceProvider(previewView.surfaceProvider)
                             }
 
+                            val analysisResolution = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        AndroidSize(1280, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                    ),
+                                )
+                                .build()
+
                             val analysis = ImageAnalysis.Builder()
+                                .setResolutionSelector(analysisResolution)
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .build()
                                 .also { imageAnalysis ->
@@ -300,6 +322,10 @@ private fun CameraXQrScannerView(
                                             imageProxy = imageProxy,
                                             reader = reader,
                                             delivered = delivered,
+                                            chunkAssembler = chunkAssembler,
+                                            onChunkProgress = { got, tot ->
+                                                mainHandler.post { chunkProgress = got to tot }
+                                            },
                                         ) { decodedText ->
                                             mainHandler.post { latestOnScanned(decodedText) }
                                         }
@@ -391,8 +417,11 @@ private fun CameraXQrScannerView(
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 84.dp),
         ) {
+            val displayCaption = chunkProgress?.let { (got, tot) ->
+                "Scanning animated QR · $got / $tot"
+            } ?: caption
             Text(
-                text = "Scan Scruple address",
+                text = displayCaption,
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White,
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
@@ -502,6 +531,8 @@ private fun decodeQrFromImageProxy(
     imageProxy: ImageProxy,
     reader: MultiFormatReader,
     delivered: AtomicBoolean,
+    chunkAssembler: MultisigPairingCodec.ChunkedQrAssembler,
+    onChunkProgress: (Int, Int) -> Unit,
     onResult: (String) -> Unit,
 ) {
     try {
@@ -540,8 +571,17 @@ private fun decodeQrFromImageProxy(
         }
         reader.reset()
 
-        if (!text.isNullOrBlank() && delivered.compareAndSet(false, true)) {
-            onResult(text)
+        if (!text.isNullOrBlank()) {
+            if (MultisigPairingCodec.isChunkFrame(text)) {
+                val prog = runCatching { chunkAssembler.feed(text) }.getOrNull() ?: return
+                onChunkProgress(prog.received, prog.total)
+                val assembled = prog.completed
+                if (!assembled.isNullOrBlank() && delivered.compareAndSet(false, true)) {
+                    onResult(assembled)
+                }
+            } else if (delivered.compareAndSet(false, true)) {
+                onResult(text)
+            }
         }
     } finally {
         imageProxy.close()

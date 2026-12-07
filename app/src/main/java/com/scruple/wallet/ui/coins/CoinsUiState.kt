@@ -1,5 +1,6 @@
 package com.scruple.wallet.ui.coins
 
+import com.scruple.wallet.core.model.CosignerRole
 import com.scruple.wallet.ui.wallet.WalletActivityRowUi
 import com.scruple.wallet.ui.wallet.WalletHistoryKind
 
@@ -91,6 +92,52 @@ data class PartialTxOutputUi(
     val index: Int,
     val address: String,
     val amountGrains: Long,
+    val isVaultChange: Boolean = false,
+)
+
+data class CosignSignerStatusUi(
+    val label: String,
+    val role: CosignerRole,
+    val isThisPhone: Boolean = false,
+    val hasSigned: Boolean = false,
+)
+
+data class CosignSpendSheetUi(
+    val visible: Boolean = false,
+    val vaultName: String = "Shared Vault",
+    val matchedVaultId: String? = null,
+    val securityCode: String = "",
+    val summary: PartialTxSummaryUi? = null,
+    val cosignerStatuses: List<CosignSignerStatusUi> = emptyList(),
+    val canSignWithThisPhone: Boolean = false,
+    val willCompleteThreshold: Boolean = false,
+    val qrPayload: String = "",
+    val qrFitsSingle: Boolean = true,
+    val broadcastTxid: String? = null,
+    val showEmergencyPaperSign: Boolean = false,
+    val emergencyPaperPhrase: String = "",
+    val isBusy: Boolean = false,
+    val busyLabel: String = "",
+    val errorMessage: String? = null,
+)
+
+enum class VaultRecoveryMode(val label: String) {
+    CONFIG_JSON("Vault Config File"),
+    ALL_SEEDS("All Seed Phrases"),
+}
+
+data class VaultRecoverySheetUi(
+    val visible: Boolean = false,
+    val mode: VaultRecoveryMode = VaultRecoveryMode.CONFIG_JSON,
+    val configJsonInput: String = "",
+    val seedVaultName: String = "Recovered Vault",
+    val seedThreshold: Int = 2,
+    val seedTotal: Int = 3,
+    val includeLocalPhoneSeed: Boolean = true,
+    val seedPhrases: List<String> = listOf("", "", ""),
+    val isBusy: Boolean = false,
+    val busyLabel: String = "",
+    val errorMessage: String? = null,
 )
 
 data class PartialTxSummaryUi(
@@ -104,17 +151,99 @@ data class PartialTxSummaryUi(
     val readyToFinalize: Boolean = false,
 )
 
+enum class MultisigPairingStep {
+    BACKUP_PHONE_SEED,
+    SCAN_INVITE,
+    REVIEW_INVITE,
+    SEND_RESPONSE,
+    SCAN_FINAL_VAULT,
+    VERIFY_SECURITY_CODE,
+    SHARE_MY_KEY,
+}
+
+data class PairingCosignerUi(
+    val label: String,
+    val role: CosignerRole,
+    val pubkeyHex: String,
+    val isThisPhone: Boolean = false,
+)
+
+data class ExportVaultQrUi(
+    val vaultName: String,
+    val threshold: Int,
+    val totalCosigners: Int,
+    val securityCode: String,
+    val vaultAddress: String,
+    val qrPayload: String,
+)
+
+data class MultisigPairingUiState(
+    val visible: Boolean = false,
+    val step: MultisigPairingStep = MultisigPairingStep.SCAN_INVITE,
+    val networkLabel: String = "MAINNET",
+    val walletReady: Boolean = true,
+    val hasExistingWallets: Boolean = false,
+    val createdPhoneWalletName: String = "",
+    val createdPhoneMnemonicWords: List<String> = emptyList(),
+    val postSeedBackupTargetStep: MultisigPairingStep = MultisigPairingStep.SCAN_INVITE,
+    val vaultName: String = "",
+    val threshold: Int = 2,
+    val totalKeys: Int = 3,
+    val presetSummary: String = "",
+    val initiatorLabel: String = "Desktop PC",
+    val initiatorRole: CosignerRole = CosignerRole.DESKTOP,
+    val phoneLabelInput: String = "My Phone",
+    val hasLanCallback: Boolean = false,
+    val poolSize: Int = 1,
+    val poolDeriveCompleted: Int = 0,
+    val poolDeriveTotal: Int = 0,
+    val responsePayload: String = "",
+    val responseQrFrames: List<String> = emptyList(),
+    val lanHandoffQr: String? = null,
+    val lanDelivered: Boolean = false,
+    val lanWaitingForFinalVault: Boolean = false,
+    val lanStatusNote: String? = null,
+    val isSendingLan: Boolean = false,
+    val finalVaultAddress: String = "",
+    val finalVaultLegacyAddress: String = "",
+    val securityCode: String = "",
+    val cosigners: List<PairingCosignerUi> = emptyList(),
+    val isStandaloneImport: Boolean = false,
+    val keySharePayload: String = "",
+    val manualCodeInput: String = "",
+    val isBusy: Boolean = false,
+    val errorMessage: String? = null,
+)
+
 data class MultisigVaultUi(
     val id: String,
     val name: String,
     val threshold: Int,
     val totalCosigners: Int,
     val vaultAddress: String,
+    val legacyAddress: String = "",
+    val securityCode: String = "",
+    val cosigners: List<PairingCosignerUi> = emptyList(),
     val matureBalanceGrains: Long = 0L,
+    val immatureBalanceGrains: Long = 0L,
+    val unconfirmedIncomingGrains: Long = 0L,
+    val pendingOutgoingGrains: Long = 0L,
     val utxoCount: Int = 0,
+    val isRotating: Boolean = false,
+    val poolSize: Int = 1,
+    val backupReserveSize: Int = 0,
+    val activeReceiveIndex: Int = 0,
+    val usedAddressCount: Int = 0,
+    val recentActivity: List<WalletActivityRowUi> = emptyList(),
+    val isPersisted: Boolean = true,
 )
 
 data class MultisigUiState(
+    val networkLabel: String = "MAINNET",
+    val nodeConnected: Boolean = false,
+    val nodeHeight: Long = 0L,
+    val nodeHeaderHeight: Long = 0L,
+    val hasExistingWallets: Boolean = false,
     val localCosignerKeys: List<AddressItemUi> = emptyList(),
     val selectedLocalKeyIndex: Int = 0,
     val vaults: List<MultisigVaultUi> = emptyList(),
@@ -130,6 +259,11 @@ data class MultisigUiState(
     val partialSummary: PartialTxSummaryUi? = null,
     val partialError: String? = null,
     val showCreateVaultSheet: Boolean = false,
+    val pairing: MultisigPairingUiState = MultisigPairingUiState(),
+    val cosignSheet: CosignSpendSheetUi = CosignSpendSheetUi(),
+    val recoverySheet: VaultRecoverySheetUi = VaultRecoverySheetUi(),
+    val exportVaultQrModal: ExportVaultQrUi? = null,
+    val deleteVaultTarget: MultisigVaultUi? = null,
     val isBusy: Boolean = false,
 )
 
@@ -198,7 +332,54 @@ interface CoinsActions {
     fun onCommitLabelEdit() {}
     fun onDismissLabelEdit() {}
 
-    // Multisig
+    // Multisig — Guided QR Pairing & Vault Management
+    fun onOpenMultisigPairing() {}
+    fun onOpenSharePhoneKey() {}
+    fun onDismissMultisigPairing() {}
+    fun onMultisigQuickCreatePhoneWallet() {}
+    fun onMultisigPhoneSeedBackupConfirmed() {}
+    fun onMultisigUnlockExistingWallet() {}
+    fun onMultisigScanInviteQr() {}
+    fun onMultisigScanFinalVaultQr() {}
+    fun onMultisigManualCodeChanged(value: String) {}
+    fun onMultisigSubmitManualCode() {}
+    fun onMultisigPhoneLabelChanged(value: String) {}
+    fun onMultisigApprovePairing() {}
+    fun onMultisigRetryLanDelivery() {}
+    fun onMultisigCopyResponseCode() {}
+    fun onMultisigShareResponseCode() {}
+    fun onMultisigAdvanceToScanFinal() {}
+    fun onMultisigConfirmSavePairedVault() {}
+    fun onMultisigCancelSecurityMismatch() {}
+    fun onMultisigRefreshKeyShare() {}
+    fun onMultisigCopyKeyShare() {}
+    fun onMultisigShareKeyShare() {}
+    fun onMultisigExportVaultQr(vault: MultisigVaultUi) {}
+    fun onMultisigDismissExportVaultQr() {}
+    fun onMultisigCopyExportVaultQr() {}
+    fun onMultisigShareExportVaultQr() {}
+    fun onMultisigRequestDeleteVault(vault: MultisigVaultUi) {}
+    fun onMultisigConfirmDeleteVault() {}
+    fun onMultisigDismissDeleteVault() {}
+    fun onMultisigRotateReceiveAddress(vault: MultisigVaultUi) {}
+    fun onMultisigShareVaultBackupJson(vault: MultisigVaultUi) {}
+    fun onMultisigCopyVaultBackupJson(vault: MultisigVaultUi) {}
+    fun onMultisigOpenVaultTxDetail(txidHex: String) {}
+    fun onMultisigOpenRestoreSheet() {}
+    fun onMultisigDismissRestoreSheet() {}
+    fun onMultisigRestoreModeChanged(mode: VaultRecoveryMode) {}
+    fun onMultisigRestoreConfigJsonChanged(value: String) {}
+    fun onMultisigRestoreFromConfigJson() {}
+    fun onMultisigRestoreSeedNameChanged(value: String) {}
+    fun onMultisigRestoreSeedPolicyChanged(threshold: Int, total: Int) {}
+    fun onMultisigRestoreIncludePhoneChanged(include: Boolean) {}
+    fun onMultisigRestoreSeedPhraseChanged(index: Int, value: String) {}
+    fun onMultisigRestoreFromAllSeeds() {}
+    fun onMultisigToggleEmergencyPaperSign() {}
+    fun onMultisigEmergencyPaperPhraseChanged(value: String) {}
+    fun onMultisigSignWithEmergencyPaper() {}
+
+    // Multisig — Advanced / Manual & PartialTx Cosigning
     fun onOpenCreateVaultSheet() {}
     fun onDismissCreateVaultSheet() {}
     fun onMultisigLocalKeySelected(index: Int) {}
@@ -219,6 +400,16 @@ interface CoinsActions {
     fun onMultisigMergeJsonChanged(value: String) {}
     fun onMultisigMergeCosignerJson() {}
     fun onMultisigFinalizeAndBroadcast() {}
+
+    // Multisig — QR Scan-to-Cosign & Broadcast Sheet
+    fun onMultisigScanCosignQr() {}
+    fun onMultisigOpenCosignSheet() {}
+    fun onMultisigDismissCosignSheet() {}
+    fun onMultisigApproveAndBroadcastCosign() {}
+    fun onMultisigApproveOnlyCosign() {}
+    fun onMultisigBroadcastReadyCosign() {}
+    fun onMultisigCopyCosignQrCode() {}
+    fun onMultisigShareCosignQrCode() {}
 
     object NoOp : CoinsActions
 }

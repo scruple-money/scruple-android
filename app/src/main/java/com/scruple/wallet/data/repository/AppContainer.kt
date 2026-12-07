@@ -15,6 +15,8 @@ import com.scruple.wallet.network.node.NetworkType
 import com.scruple.wallet.network.node.NodeManager
 import com.scruple.wallet.network.node.NodeMode
 import com.scruple.wallet.network.node.NodeProfile
+import com.scruple.wallet.network.pairing.LanPairingSender
+import com.scruple.wallet.network.pairing.OkHttpLanPairingSender
 import com.scruple.wallet.network.rpc.ScrupleRpcApi
 import com.scruple.wallet.network.rpc.ScrupleRpcClient
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +38,7 @@ class AppContainer(
     val minerController: MinerController,
     val minerRepository: MinerRepository,
     val embeddedNodeController: EmbeddedNodeController? = null,
+    val lanPairingSender: LanPairingSender = OkHttpLanPairingSender(),
 ) {
     /**
      * Load wallet metadata and persisted node profiles from disk.

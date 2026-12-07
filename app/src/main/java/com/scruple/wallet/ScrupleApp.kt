@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.PersistableBundle
 import androidx.compose.foundation.layout.Column
@@ -75,6 +76,7 @@ fun ScrupleApp(
     val minerState by viewModel.minerUiState.collectAsStateWithLifecycle()
     val nodeState by viewModel.nodeUiState.collectAsStateWithLifecycle()
     val showQrScanner by viewModel.showQrScanner.collectAsStateWithLifecycle()
+    val qrScannerConfig by viewModel.qrScannerConfig.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
@@ -99,6 +101,20 @@ fun ScrupleApp(
         }
     }
 
+    LaunchedEffect(viewModel, context) {
+        viewModel.shareEvents.collect { event ->
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, event.subject)
+                putExtra(Intent.EXTRA_TEXT, event.text)
+            }
+            val chooser = Intent.createChooser(sendIntent, event.chooserTitle).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(chooser) }
+        }
+    }
+
     ScrupleAppContent(
         selectedDestination = selectedDestination,
         onSelectDestination = viewModel::selectDestination,
@@ -111,6 +127,9 @@ fun ScrupleApp(
         nodeState = nodeState,
         nodeActions = viewModel.nodeActions,
         showQrScanner = showQrScanner,
+        qrScannerCaption = qrScannerConfig?.caption ?: "Scan Scruple address",
+        qrScannerRationale = qrScannerConfig?.rationale
+            ?: "Grant camera access to scan Scruple addresses and vault pairing QR codes.",
         onQrScanned = viewModel::onQrCodeScanned,
         onQrScannerDismissed = viewModel::onQrScannerDismissed,
         snackbarHostState = snackbarHostState,
@@ -135,6 +154,8 @@ fun ScrupleAppContent(
     nodeState: NodeUiState = NodeUiState(),
     nodeActions: NodeActions = NodeActions(),
     showQrScanner: Boolean = false,
+    qrScannerCaption: String = "Scan Scruple address",
+    qrScannerRationale: String = "Grant camera access to scan Scruple addresses and vault pairing QR codes.",
     onQrScanned: (String) -> Unit = {},
     onQrScannerDismissed: () -> Unit = {},
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
@@ -211,6 +232,8 @@ fun ScrupleAppContent(
         QrScannerDialog(
             onScanned = onQrScanned,
             onDismiss = onQrScannerDismissed,
+            caption = qrScannerCaption,
+            permissionRationale = qrScannerRationale,
         )
     }
 }

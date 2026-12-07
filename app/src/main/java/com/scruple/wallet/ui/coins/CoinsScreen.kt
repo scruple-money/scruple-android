@@ -35,17 +35,25 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.NorthEast
 import androidx.compose.material.icons.outlined.QrCode2
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Toll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,11 +67,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scruple.wallet.ui.components.AmountText
@@ -151,7 +165,7 @@ fun CoinsScreen(
                 }
             }
 
-            if (!state.walletOpen) {
+            if (!state.walletOpen && state.activeSegment != CoinsSegment.MULTISIG) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -164,6 +178,61 @@ fun CoinsScreen(
                             description = "Open or create a wallet on the Wallet tab to inspect activity, UTXOs, addresses, and multisig vaults.",
                             icon = Icons.Outlined.Toll,
                         )
+                    }
+                }
+            } else if (!state.walletOpen && state.activeSegment == CoinsSegment.MULTISIG) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = ScrupleSpacing.screenHorizontal),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ScrupleCard(contentPadding = PaddingValues(ScrupleSpacing.lg)) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(36.dp),
+                            )
+                            Text(
+                                text = "Shared Vaults",
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            Text(
+                                text = "Pair this phone with your PC to protect savings with 2-of-3 (PC + Phone + Paper Backup), 2-of-2, or 3-of-5 security.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = actions::onOpenMultisigPairing,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp),
+                            ) {
+                                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.size(8.dp))
+                                Text("Pair Vault with PC")
+                            }
+                            if (state.multisig.hasExistingWallets) {
+                                OutlinedButton(
+                                    onClick = actions::onMultisigUnlockExistingWallet,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(46.dp),
+                                ) {
+                                    Icon(Icons.Outlined.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Unlock Existing Wallet")
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -271,6 +340,58 @@ fun CoinsScreen(
             state = state.multisig,
             actions = actions,
             onDismiss = actions::onDismissCreateVaultSheet,
+        )
+    }
+
+    if (state.multisig.pairing.visible) {
+        MultisigPairingSheet(
+            state = state.multisig.pairing,
+            actions = actions,
+            onDismiss = actions::onDismissMultisigPairing,
+        )
+    }
+
+    if (state.multisig.cosignSheet.visible) {
+        MultisigCosignSheet(
+            state = state.multisig.cosignSheet,
+            walletOpen = state.walletOpen,
+            actions = actions,
+            onDismiss = actions::onMultisigDismissCosignSheet,
+        )
+    }
+
+    if (state.multisig.recoverySheet.visible) {
+        RestoreVaultSheet(
+            state = state.multisig.recoverySheet,
+            actions = actions,
+            onDismiss = actions::onMultisigDismissRestoreSheet,
+        )
+    }
+
+    state.multisig.exportVaultQrModal?.let { modal ->
+        ExportVaultQrSheet(
+            modal = modal,
+            onCopy = actions::onMultisigCopyExportVaultQr,
+            onShare = actions::onMultisigShareExportVaultQr,
+            onDismiss = actions::onMultisigDismissExportVaultQr,
+        )
+    }
+
+    state.multisig.deleteVaultTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = actions::onMultisigDismissDeleteVault,
+            title = { Text("Remove '${target.name}'?") },
+            text = {
+                Text(
+                    "This removes the saved vault view from this phone. Your phone's private key and on-chain funds are NOT deleted, and you can re-import the vault anytime using its QR code.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = actions::onMultisigConfirmDeleteVault) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = actions::onMultisigDismissDeleteVault) { Text("Cancel") }
+            },
         )
     }
 
@@ -831,6 +952,9 @@ private fun MultisigSegmentContent(
 ) {
     val context = LocalContext.current
     val semantic = MaterialTheme.scrupleColors
+    var showSendForm by remember(state.activeVault?.id) { mutableStateOf(false) }
+    var detailsExpanded by remember(state.activeVault?.id) { mutableStateOf(false) }
+    var advancedExpanded by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -841,28 +965,62 @@ private fun MultisigSegmentContent(
         ),
         verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
     ) {
-        // 1. Vaults header + Create Vault action
-        item(key = "multisig_vaults_header") {
-            SectionHeader(
-                title = "M-of-N Vaults (xsl2: · max 15 keys)",
-                actionLabel = "+ Create Vault",
-                onAction = actions::onOpenCreateVaultSheet,
-            )
-        }
-
+        // 1. Empty State (no shared vaults saved yet)
         if (state.activeVault == null && state.vaults.isEmpty()) {
             item(key = "multisig_empty_vaults") {
-                ScrupleCard {
-                    EmptyState(
-                        title = "No multisig vaults derived",
-                        description = "Derive a native post-quantum xsl2: M-of-N SQIsign vault (up to 15 cosigners, zero Script VM).",
-                        icon = Icons.Outlined.Shield,
-                        primaryActionLabel = "Create xsl2: Vault",
-                        onPrimaryAction = actions::onOpenCreateVaultSheet,
-                    )
+                ScrupleCard(contentPadding = PaddingValues(ScrupleSpacing.lg)) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        EmptyState(
+                            title = "Shared Vaults",
+                            description = "Protect your Scruple across your PC, phone, and an optional paper backup.",
+                            icon = Icons.Outlined.Shield,
+                            primaryActionLabel = "Pair with PC",
+                            onPrimaryAction = actions::onOpenMultisigPairing,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                        ) {
+                            OutlinedButton(
+                                onClick = actions::onMultisigScanCosignQr,
+                                shape = CircleShape,
+                                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                                modifier = Modifier
+                                    .weight(1.2f)
+                                    .height(44.dp),
+                            ) {
+                                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("Approve Spend")
+                            }
+                            OutlinedButton(
+                                onClick = actions::onOpenSharePhoneKey,
+                                shape = CircleShape,
+                                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp),
+                            ) {
+                                Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("My Key QR")
+                            }
+                        }
+                        TextButton(
+                            onClick = actions::onMultisigOpenRestoreSheet,
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        ) {
+                            Text("Restore Existing Vault (Backup File or Seed Phrases)")
+                        }
+                    }
                 }
             }
         } else {
+            // Optional vault switcher ONLY when user has more than 1 vault
             if (state.vaults.size > 1) {
                 item(key = "multisig_vault_picker") {
                     Row(
@@ -873,7 +1031,7 @@ private fun MultisigSegmentContent(
                     ) {
                         state.vaults.forEach { v ->
                             FilterChipPill(
-                                label = "${v.name} (${v.threshold}/${v.totalCosigners})",
+                                label = v.name,
                                 selected = state.activeVault?.id == v.id,
                                 onClick = { actions.onMultisigSelectVault(v) },
                             )
@@ -882,247 +1040,596 @@ private fun MultisigSegmentContent(
                 }
             }
 
+            // 2. Balance-First Hero Vault Card (modeled on WalletBalanceHeroCard)
             state.activeVault?.let { vault ->
                 item(key = "multisig_active_vault") {
-                    ScrupleCard {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ScrupleCard(contentPadding = PaddingValues(ScrupleSpacing.lg)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md)) {
+                            // Calm header: vault name + quiet policy + refresh icon
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                                    modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    StatusPill(
-                                        text = "${vault.threshold}-of-${vault.totalCosigners} xsl2:",
-                                        tone = StatusTone.INFO,
-                                        icon = Icons.Outlined.Shield,
-                                    )
                                     Text(
                                         text = vault.name,
                                         style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "· ${vault.threshold} of ${vault.totalCosigners}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                IconButton(onClick = actions::onMultisigRefreshVaultUtxos) {
+                                IconButton(
+                                    onClick = actions::onMultisigRefreshVaultUtxos,
+                                    modifier = Modifier.size(32.dp),
+                                ) {
                                     Icon(
                                         imageVector = Icons.Outlined.Refresh,
-                                        contentDescription = "Refresh vault UTXOs",
+                                        contentDescription = "Refresh vault balance",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
                             }
 
-                            MonoAddressRow(
-                                address = vault.vaultAddress,
-                                truncateKeep = 12,
-                                trailingContent = {
-                                    IconButton(onClick = { actions.onOpenAddressQr(vault.vaultAddress) }) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.QrCode2,
-                                            contentDescription = "Vault QR",
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                },
-                            )
+                            // HERO BALANCE — deducts mempool spends and includes unconfirmed change/deposits!
+                            val displayBalanceGrains = vault.matureBalanceGrains +
+                                vault.immatureBalanceGrains +
+                                vault.unconfirmedIncomingGrains
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                AmountText(
+                                    grains = displayBalanceGrains,
+                                    style = ScrupleTextStyles.displayHero,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    glyphColor = MaterialTheme.colorScheme.primary,
+                                    showTicker = true,
+                                )
+                                if (vault.unconfirmedIncomingGrains > 0L || vault.pendingOutgoingGrains > 0L) {
+                                    Text(
+                                        text = "℈${formatGrainsToXsl(vault.matureBalanceGrains)} confirmed" +
+                                            if (vault.unconfirmedIncomingGrains > 0L) {
+                                                " · ℈${formatGrainsToXsl(vault.unconfirmedIncomingGrains)} unconfirmed"
+                                            } else {
+                                                ""
+                                            },
+                                        style = MaterialTheme.typography.bodySmall.tabular(),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    Text(
+                                        text = "${formatGrainsCount(displayBalanceGrains)} grains · ${vault.utxoCount} coin${if (vault.utxoCount == 1) "" else "s"}",
+                                        style = MaterialTheme.typography.bodySmall.tabular(),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (vault.immatureBalanceGrains > 0L) {
+                                    Text(
+                                        text = "℈${formatGrainsToXsl(vault.immatureBalanceGrains)} immature",
+                                        style = MaterialTheme.typography.bodySmall.tabular(),
+                                        color = semantic.info,
+                                    )
+                                }
+                                if (vault.pendingOutgoingGrains > 0L) {
+                                    Text(
+                                        text = "-℈${formatGrainsToXsl(vault.pendingOutgoingGrains)} sending",
+                                        style = MaterialTheme.typography.bodySmall.tabular().copy(fontWeight = FontWeight.Medium),
+                                        color = semantic.negative,
+                                    )
+                                }
+                            }
 
+                            if (!state.nodeConnected || state.nodeHeight == 0L || state.nodeHeaderHeight > state.nodeHeight) {
+                                val syncMsg = when {
+                                    !state.nodeConnected ->
+                                        "Node offline — connect to refresh balance."
+                                    state.nodeHeaderHeight > state.nodeHeight ->
+                                        "Syncing node (#${formatGrainsCount(state.nodeHeight)} / #${formatGrainsCount(state.nodeHeaderHeight)})…"
+                                    else ->
+                                        "Syncing blocks…"
+                                }
+                                Text(
+                                    text = syncMsg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = semantic.warning,
+                                )
+                            }
+
+                            if (!state.vaultError.isNullOrBlank()) {
+                                Text(
+                                    text = state.vaultError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = semantic.negative,
+                                )
+                            }
+
+                            // Primary 2-button action row: Approve Spend (Scan QR) + Receive
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                            ) {
+                                Button(
+                                    onClick = actions::onMultisigScanCosignQr,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .weight(1.35f)
+                                        .height(48.dp),
+                                ) {
+                                    Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text(
+                                        text = "Approve Spend",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { actions.onOpenAddressQr(vault.vaultAddress) },
+                                    shape = CircleShape,
+                                    border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp),
+                                ) {
+                                    Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Receive")
+                                }
+                            }
+
+                            if (state.partialSummary != null) {
+                                OutlinedButton(
+                                    onClick = actions::onMultisigOpenCosignSheet,
+                                    shape = CircleShape,
+                                    border = BorderStroke(ScrupleStroke.hairline, semantic.positive.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(42.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Resume Pending Approval")
+                                }
+                            }
+
+                            // Quiet secondary links: Send · Deposit · Vault Details
+                            HorizontalDivider(color = semantic.hairline)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Column {
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (vault.utxoCount > 0) {
+                                        TextButton(onClick = { showSendForm = !showSendForm }) {
+                                            Text(if (showSendForm) "Close Send" else "Send")
+                                        }
+                                    }
+                                    TextButton(onClick = { actions.onMultisigFundVault(vault.vaultAddress) }) {
+                                        Text("Deposit")
+                                    }
+                                }
+                                TextButton(onClick = { detailsExpanded = !detailsExpanded }) {
                                     Text(
-                                        text = "MATURE VAULT BALANCE",
-                                        style = ScrupleTextStyles.sectionEyebrow,
+                                        text = "Vault Details",
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                    AmountText(
-                                        grains = vault.matureBalanceGrains,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = semantic.positive,
+                                    Spacer(modifier = Modifier.size(2.dp))
+                                    Icon(
+                                        imageVector = if (detailsExpanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
                                     )
-                                }
-                                OutlinedButton(
-                                    onClick = { actions.onMultisigFundVault(vault.vaultAddress) },
-                                    shape = CircleShape,
-                                ) {
-                                    Text("Fund Vault")
                                 }
                             }
 
-                            if (vault.utxoCount > 0) {
-                                HorizontalDivider(color = semantic.hairline)
-                                Text(
-                                    text = "PROPOSE VAULT SPEND",
-                                    style = ScrupleTextStyles.sectionEyebrow,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                OutlinedTextField(
-                                    value = state.proposeRecipient,
-                                    onValueChange = actions::onMultisigProposeRecipientChanged,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    label = { Text("Recipient (xsl1 / txsl1 / xsl2)") },
-                                    singleLine = true,
-                                    textStyle = ScrupleTextStyles.monoData,
-                                    shape = RoundedCornerShape(ScrupleRadius.md),
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
-                                ) {
+                            // Toggleable inline Send form (hidden by default)
+                            AnimatedVisibility(visible = showSendForm && vault.utxoCount > 0) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    HorizontalDivider(color = semantic.hairline)
                                     OutlinedTextField(
-                                        value = state.proposeAmount,
-                                        onValueChange = actions::onMultisigProposeAmountChanged,
-                                        modifier = Modifier.weight(1.3f),
-                                        label = { Text("Amount (XSL)") },
+                                        value = state.proposeRecipient,
+                                        onValueChange = actions::onMultisigProposeRecipientChanged,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        label = { Text("Recipient address") },
                                         singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        textStyle = ScrupleTextStyles.monoData,
                                         shape = RoundedCornerShape(ScrupleRadius.md),
                                     )
-                                    OutlinedTextField(
-                                        value = state.proposeFeeRateGrPerByte.toString(),
-                                        onValueChange = { v ->
-                                            v.toLongOrNull()?.let { actions.onMultisigProposeFeeRateChanged(it.coerceAtLeast(1L)) }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                                    ) {
+                                        OutlinedTextField(
+                                            value = state.proposeAmount,
+                                            onValueChange = actions::onMultisigProposeAmountChanged,
+                                            modifier = Modifier.weight(1.3f),
+                                            label = { Text("Amount (XSL)") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            shape = RoundedCornerShape(ScrupleRadius.md),
+                                        )
+                                        OutlinedTextField(
+                                            value = state.proposeFeeRateGrPerByte.toString(),
+                                            onValueChange = { v ->
+                                                v.toLongOrNull()?.let { actions.onMultisigProposeFeeRateChanged(it.coerceAtLeast(1L)) }
+                                            },
+                                            modifier = Modifier.weight(0.9f),
+                                            label = { Text("Fee (gr/B)") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            shape = RoundedCornerShape(ScrupleRadius.md),
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            showSendForm = false
+                                            actions.onMultisigProposePartialTx()
                                         },
-                                        modifier = Modifier.weight(0.9f),
-                                        label = { Text("gr/B") },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                        shape = RoundedCornerShape(ScrupleRadius.md),
-                                    )
+                                        enabled = state.proposeRecipient.isNotBlank() && state.proposeAmount.isNotBlank(),
+                                        shape = CircleShape,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(46.dp),
+                                    ) {
+                                        Text("Continue to Sign")
+                                    }
                                 }
-                                Button(
-                                    onClick = actions::onMultisigProposePartialTx,
-                                    enabled = state.proposeRecipient.isNotBlank() && state.proposeAmount.isNotBlank(),
-                                    shape = CircleShape,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("Propose PartialTx")
+                            }
+
+                            // Collapsible Vault Details drawer (address, security code, keys, share, remove)
+                            AnimatedVisibility(visible = detailsExpanded) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    HorizontalDivider(color = semantic.hairline)
+
+                                    if (vault.securityCode.isNotBlank()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "Security Code",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Text(
+                                                text = vault.securityCode,
+                                                style = ScrupleTextStyles.monoData,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = if (vault.isRotating) {
+                                                "RECEIVE ADDRESS #${vault.activeReceiveIndex} · UNUSED"
+                                            } else {
+                                                "VAULT ADDRESS"
+                                            },
+                                            style = ScrupleTextStyles.sectionEyebrow,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        if (vault.isRotating) {
+                                            TextButton(
+                                                onClick = { actions.onMultisigRotateReceiveAddress(vault) },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            ) {
+                                                Text("New Address", style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+                                    }
+
+                                    MonoAddressRow(
+                                        address = vault.vaultAddress,
+                                        label = null,
+                                        truncateKeep = 12,
+                                    )
+
+                                    if (vault.isRotating) {
+                                        val poolNote = buildString {
+                                            append("${vault.usedAddressCount} / ${vault.poolSize} addresses used")
+                                            if (vault.backupReserveSize > 0) {
+                                                append(" · +${vault.backupReserveSize} backup reserve")
+                                            }
+                                        }
+                                        Text(
+                                            text = poolNote,
+                                            style = MaterialTheme.typography.bodySmall.tabular(),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+
+                                    if (vault.cosigners.isNotEmpty()) {
+                                        Text(
+                                            text = "KEYS (${vault.threshold} OF ${vault.totalCosigners})",
+                                            style = ScrupleTextStyles.sectionEyebrow,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        vault.cosigners.forEach { cosigner ->
+                                            CosignerBadgeRow(cosigner = cosigner)
+                                        }
+                                    }
+
+                                    // Public zero-secret Vault Config Backup (survives losing a device + its seed)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = { actions.onMultisigShareVaultBackupJson(vault) },
+                                            shape = CircleShape,
+                                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                                            modifier = Modifier
+                                                .weight(1.25f)
+                                                .height(42.dp),
+                                        ) {
+                                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.size(6.dp))
+                                            Text("Backup Config")
+                                        }
+                                        OutlinedButton(
+                                            onClick = { actions.onMultisigCopyVaultBackupJson(vault) },
+                                            shape = CircleShape,
+                                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(42.dp),
+                                        ) {
+                                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.size(6.dp))
+                                            Text("Copy JSON")
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = { actions.onMultisigExportVaultQr(vault) },
+                                            shape = CircleShape,
+                                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(42.dp),
+                                        ) {
+                                            Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.size(6.dp))
+                                            Text("Sync QR")
+                                        }
+                                        OutlinedButton(
+                                            onClick = { actions.onMultisigRequestDeleteVault(vault) },
+                                            shape = CircleShape,
+                                            border = BorderStroke(ScrupleStroke.hairline, semantic.negative.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(42.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.DeleteOutline,
+                                                contentDescription = null,
+                                                tint = semantic.negative,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(modifier = Modifier.size(6.dp))
+                                            Text("Remove", color = semantic.negative)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // 2. Offline PartialTx Cosigning Workflow
-        item(key = "multisig_cosign_section") {
-            SectionHeader(title = "Cosign PartialTx (Offline JSON)")
-        }
+            // 2b. Clean Vault Activity card (confirmed + mempool transactions across all vault addresses)
+            state.activeVault?.let { vault ->
+                item(key = "multisig_vault_activity") {
+                    ScrupleCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "VAULT ACTIVITY",
+                                style = ScrupleTextStyles.sectionEyebrow,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (vault.recentActivity.isEmpty()) {
+                                Text(
+                                    text = "No vault transactions yet.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                vault.recentActivity.take(20).forEachIndexed { idx, row ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(color = semantic.hairline)
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(ScrupleRadius.sm))
+                                            .clickable { actions.onMultisigOpenVaultTxDetail(row.txidHex) }
+                                            .padding(vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                val title = when (row.kind) {
+                                                    WalletHistoryKind.RECEIVED -> "Received"
+                                                    WalletHistoryKind.SENT -> "Sent"
+                                                    WalletHistoryKind.MINED -> "Mined"
+                                                    WalletHistoryKind.SELF_TRANSFER -> "Self Transfer"
+                                                }
+                                                Text(
+                                                    text = title,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                                if (!row.confirmed) {
+                                                    StatusPill(text = "Pending", tone = StatusTone.WARNING)
+                                                } else if (row.blockHeight != null) {
+                                                    Text(
+                                                        text = "#${row.blockHeight}",
+                                                        style = ScrupleTextStyles.monoData,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = truncateMiddle(row.txidHex, 8),
+                                                style = ScrupleTextStyles.monoData,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        val isPositive = row.netAmountGrains > 0L
+                                        val isNegative = row.netAmountGrains < 0L
+                                        val amtColor = when {
+                                            isPositive -> semantic.positive
+                                            isNegative -> semantic.negative
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        val sign = when {
+                                            isPositive -> "+"
+                                            isNegative -> "-"
+                                            else -> ""
+                                        }
+                                        Text(
+                                            text = "$sign℈${formatGrainsToXsl(kotlin.math.abs(row.netAmountGrains))}",
+                                            style = MaterialTheme.typography.bodyMedium.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                            color = amtColor,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
-        item(key = "multisig_partial_card") {
-            ScrupleCard {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = state.partialJsonInput,
-                        onValueChange = actions::onMultisigPartialJsonChanged,
-                        modifier = Modifier.fillMaxWidth(),
-                        textStyle = ScrupleTextStyles.monoData,
-                        label = { Text("PartialTx JSON") },
-                        placeholder = { Text("Paste PartialTx JSON or propose a spend above…") },
-                        minLines = 3,
-                        maxLines = 6,
-                        shape = RoundedCornerShape(ScrupleRadius.md),
-                    )
-
+            // Quiet secondary actions below hero card: Pair New Vault · Restore · My Key QR
+            item(key = "multisig_secondary_actions") {
+                Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
                     ) {
                         OutlinedButton(
-                            onClick = actions::onMultisigParsePartialJson,
-                            enabled = state.partialJsonInput.isNotBlank(),
+                            onClick = actions::onOpenMultisigPairing,
                             shape = CircleShape,
-                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                            modifier = Modifier
+                                .weight(1.1f)
+                                .height(44.dp),
                         ) {
-                            Text("Parse JSON")
+                            Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Pair New Vault")
                         }
                         OutlinedButton(
-                            onClick = {
-                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                if (cm != null && state.partialJsonInput.isNotBlank()) {
-                                    cm.setPrimaryClip(ClipData.newPlainText("PartialTx", state.partialJsonInput))
-                                }
-                            },
-                            enabled = state.partialJsonInput.isNotBlank(),
+                            onClick = actions::onOpenSharePhoneKey,
                             shape = CircleShape,
-                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp),
                         ) {
-                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.size(4.dp))
-                            Text("Copy JSON")
+                            Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("My Key QR")
                         }
                     }
-
-                    if (!state.partialError.isNullOrBlank()) {
-                        Text(text = state.partialError, style = MaterialTheme.typography.bodySmall, color = semantic.negative)
+                    TextButton(
+                        onClick = actions::onMultisigOpenRestoreSheet,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Restore Vault (Config Backup or Seed Phrases)")
                     }
+                }
+            }
+        }
 
-                    state.partialSummary?.let { summary ->
+        // 3. Quiet Collapsible Advanced Tools (tucked at bottom)
+        item(key = "multisig_advanced_card") {
+            ScrupleCard(contentPadding = PaddingValues(0.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { advancedExpanded = !advancedExpanded }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Advanced (Manual Setup & Raw JSON)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Icon(
+                        imageVector = if (advancedExpanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = if (advancedExpanded) "Collapse" else "Expand",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                AnimatedVisibility(visible = advancedExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         HorizontalDivider(color = semantic.hairline)
-                        Row(
+
+                        OutlinedButton(
+                            onClick = actions::onOpenCreateVaultSheet,
+                            shape = CircleShape,
+                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text("TxID", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(truncateMiddle(summary.txidHex, 10), style = ScrupleTextStyles.monoData)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text("In / Out / Fee", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(
-                                text = "℈${formatGrainsToXsl(summary.totalInGrains)} → ℈${formatGrainsToXsl(summary.totalOutGrains)} (${summary.feeGrains} gr)",
-                                style = ScrupleTextStyles.monoData,
-                            )
+                            Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Manual Custom Setup (Advanced)")
                         }
 
-                        if (summary.progress.isNotEmpty()) {
-                            Text(
-                                text = "SIGNATURE PROGRESS",
-                                style = ScrupleTextStyles.sectionEyebrow,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            summary.progress.forEach { prog ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    StatusPill(
-                                        text = "${prog.validSignatures}/${prog.requiredSignatures} sigs",
-                                        tone = if (prog.isMet) StatusTone.POSITIVE else StatusTone.WARNING,
-                                    )
-                                    Text(
-                                        text = truncateMiddle(prog.vaultAddress, 10),
-                                        style = ScrupleTextStyles.monoData,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
+                        HorizontalDivider(color = semantic.hairline)
 
-                        // Merge cosigner JSON
+                        Text(
+                            text = "COSIGN SHARED SPEND (PARTIAL TX JSON)",
+                            style = ScrupleTextStyles.sectionEyebrow,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
                         OutlinedTextField(
-                            value = state.mergeJsonInput,
-                            onValueChange = actions::onMultisigMergeJsonChanged,
+                            value = state.partialJsonInput,
+                            onValueChange = actions::onMultisigPartialJsonChanged,
                             modifier = Modifier.fillMaxWidth(),
                             textStyle = ScrupleTextStyles.monoData,
-                            placeholder = { Text("Paste cosigner PartialTx JSON to merge…") },
-                            singleLine = true,
-                            trailingIcon = {
-                                TextButton(
-                                    onClick = actions::onMultisigMergeCosignerJson,
-                                    enabled = state.mergeJsonInput.isNotBlank(),
-                                ) {
-                                    Text("Merge")
-                                }
-                            },
+                            label = { Text("PartialTx JSON") },
+                            placeholder = { Text("Paste PartialTx JSON or start a spend above…") },
+                            minLines = 3,
+                            maxLines = 6,
                             shape = RoundedCornerShape(ScrupleRadius.md),
                         )
 
@@ -1131,23 +1638,120 @@ private fun MultisigSegmentContent(
                             horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
                         ) {
                             OutlinedButton(
-                                onClick = actions::onMultisigSignPartialTx,
+                                onClick = actions::onMultisigParsePartialJson,
+                                enabled = state.partialJsonInput.isNotBlank(),
                                 shape = CircleShape,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(46.dp),
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Text("Sign")
+                                Text("Parse JSON")
                             }
-                            Button(
-                                onClick = actions::onMultisigFinalizeAndBroadcast,
-                                enabled = summary.readyToFinalize && !state.isBusy,
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    if (cm != null && state.partialJsonInput.isNotBlank()) {
+                                        cm.setPrimaryClip(ClipData.newPlainText("PartialTx", state.partialJsonInput))
+                                    }
+                                },
+                                enabled = state.partialJsonInput.isNotBlank(),
                                 shape = CircleShape,
-                                modifier = Modifier
-                                    .weight(1.3f)
-                                    .height(46.dp),
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Text("Finalize & Send")
+                                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.size(4.dp))
+                                Text("Copy JSON")
+                            }
+                        }
+
+                        if (!state.partialError.isNullOrBlank()) {
+                            Text(text = state.partialError, style = MaterialTheme.typography.bodySmall, color = semantic.negative)
+                        }
+
+                        state.partialSummary?.let { summary ->
+                            HorizontalDivider(color = semantic.hairline)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("TxID", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(truncateMiddle(summary.txidHex, 10), style = ScrupleTextStyles.monoData)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("In / Out / Fee", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = "℈${formatGrainsToXsl(summary.totalInGrains)} → ℈${formatGrainsToXsl(summary.totalOutGrains)} (${summary.feeGrains} gr)",
+                                    style = ScrupleTextStyles.monoData,
+                                )
+                            }
+
+                            if (summary.progress.isNotEmpty()) {
+                                Text(
+                                    text = "SIGNATURE PROGRESS",
+                                    style = ScrupleTextStyles.sectionEyebrow,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                summary.progress.forEach { prog ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        StatusPill(
+                                            text = "${prog.validSignatures}/${prog.requiredSignatures} sigs",
+                                            tone = if (prog.isMet) StatusTone.POSITIVE else StatusTone.WARNING,
+                                        )
+                                        Text(
+                                            text = truncateMiddle(prog.vaultAddress, 10),
+                                            style = ScrupleTextStyles.monoData,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = state.mergeJsonInput,
+                                onValueChange = actions::onMultisigMergeJsonChanged,
+                                modifier = Modifier.fillMaxWidth(),
+                                textStyle = ScrupleTextStyles.monoData,
+                                placeholder = { Text("Paste cosigner PartialTx JSON to merge…") },
+                                singleLine = true,
+                                trailingIcon = {
+                                    TextButton(
+                                        onClick = actions::onMultisigMergeCosignerJson,
+                                        enabled = state.mergeJsonInput.isNotBlank(),
+                                    ) {
+                                        Text("Merge")
+                                    }
+                                },
+                                shape = RoundedCornerShape(ScrupleRadius.md),
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                            ) {
+                                OutlinedButton(
+                                    onClick = actions::onMultisigSignPartialTx,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(46.dp),
+                                ) {
+                                    Text("Sign")
+                                }
+                                Button(
+                                    onClick = actions::onMultisigFinalizeAndBroadcast,
+                                    enabled = summary.readyToFinalize && !state.isBusy,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .height(46.dp),
+                                ) {
+                                    Text("Finalize & Send")
+                                }
                             }
                         }
                     }
@@ -1584,5 +2188,187 @@ private fun FilterChipPill(
             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RestoreVaultSheet(
+    state: VaultRecoverySheetUi,
+    actions: CoinsActions,
+    onDismiss: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = ScrupleRadius.sheet, topEnd = ScrupleRadius.sheet),
+        containerColor = semantic.surfaceElevated,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = ScrupleSpacing.screenHorizontal)
+                .navigationBarsPadding()
+                .padding(bottom = ScrupleSpacing.lg),
+            verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+        ) {
+            Text(
+                text = "Restore Shared Vault",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "Restore from a public .scruple-vault.json config backup (survives losing a key & its seed) OR purely from all N 24-word seed phrases.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            SegmentedTabs(
+                options = VaultRecoveryMode.entries.map { it.label },
+                selectedIndex = VaultRecoveryMode.entries.indexOf(state.mode),
+                onSelect = { idx -> actions.onMultisigRestoreModeChanged(VaultRecoveryMode.entries[idx]) },
+            )
+
+            when (state.mode) {
+                VaultRecoveryMode.CONFIG_JSON -> {
+                    OutlinedTextField(
+                        value = state.configJsonInput,
+                        onValueChange = actions::onMultisigRestoreConfigJsonChanged,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Paste .scruple-vault.json backup") },
+                        placeholder = { Text("{\"format\": \"scruple-vault-config-v1\", ...}") },
+                        minLines = 4,
+                        maxLines = 8,
+                        textStyle = ScrupleTextStyles.monoData,
+                        shape = RoundedCornerShape(ScrupleRadius.md),
+                    )
+                    Button(
+                        onClick = actions::onMultisigRestoreFromConfigJson,
+                        enabled = !state.isBusy && state.configJsonInput.isNotBlank(),
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                    ) {
+                        if (state.isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text(state.busyLabel.ifBlank { "Restoring…" })
+                        } else {
+                            Text("Verify & Restore Vault")
+                        }
+                    }
+                }
+                VaultRecoveryMode.ALL_SEEDS -> {
+                    OutlinedTextField(
+                        value = state.seedVaultName,
+                        onValueChange = actions::onMultisigRestoreSeedNameChanged,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Vault Name") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(ScrupleRadius.md),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                    ) {
+                        OutlinedTextField(
+                            value = state.seedThreshold.toString(),
+                            onValueChange = { v ->
+                                v.toIntOrNull()?.let { actions.onMultisigRestoreSeedPolicyChanged(it, state.seedTotal) }
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("Required (M)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            shape = RoundedCornerShape(ScrupleRadius.md),
+                        )
+                        OutlinedTextField(
+                            value = state.seedTotal.toString(),
+                            onValueChange = { v ->
+                                v.toIntOrNull()?.let { actions.onMultisigRestoreSeedPolicyChanged(state.seedThreshold, it) }
+                            },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("Total Keys (N)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            shape = RoundedCornerShape(ScrupleRadius.md),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ScrupleRadius.sm))
+                            .clickable { actions.onMultisigRestoreIncludePhoneChanged(!state.includeLocalPhoneSeed) }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = state.includeLocalPhoneSeed,
+                            onCheckedChange = actions::onMultisigRestoreIncludePhoneChanged,
+                        )
+                        Text(
+                            text = "Use this phone's active wallet as Key #1",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    for (i in 0 until state.seedTotal) {
+                        if (i == 0 && state.includeLocalPhoneSeed) continue
+                        val roleLabel = when (i) {
+                            0 -> "Phone"
+                            1 -> "Desktop PC"
+                            2 -> "Paper Backup"
+                            else -> "Cosigner ${i + 1}"
+                        }
+                        OutlinedTextField(
+                            value = state.seedPhrases.getOrElse(i) { "" },
+                            onValueChange = { actions.onMultisigRestoreSeedPhraseChanged(i, it) },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Key #${i + 1} ($roleLabel) · 24-word phrase") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            shape = RoundedCornerShape(ScrupleRadius.md),
+                        )
+                    }
+                    Button(
+                        onClick = actions::onMultisigRestoreFromAllSeeds,
+                        enabled = !state.isBusy,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                    ) {
+                        if (state.isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text(state.busyLabel.ifBlank { "Recovering…" })
+                        } else {
+                            Text("Recover & Scan Blockchain")
+                        }
+                    }
+                }
+            }
+
+            if (!state.errorMessage.isNullOrBlank()) {
+                Text(
+                    text = state.errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = semantic.negative,
+                )
+            }
+        }
     }
 }

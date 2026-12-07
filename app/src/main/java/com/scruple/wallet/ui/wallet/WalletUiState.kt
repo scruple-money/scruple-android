@@ -33,6 +33,7 @@ enum class WalletSheetMode {
     UNLOCK,
     CREATE,
     BACKUP,
+    VIEW_SEED_PHRASE,
     RECOVER,
     ENCRYPT,
     DELETE,
@@ -199,6 +200,7 @@ data class WalletOnboardingUiState(
     val byoeStatus: ByoeStatusUi = ByoeStatusUi(),
     val backupWalletName: String = "",
     val backupWords: List<String> = emptyList(),
+    val backupPhraseUnavailableReason: String? = null,
     val recoverTabJson: Boolean = false,
     val recoverMnemonicInput: String = "",
     val recoverJsonInput: String = "",
@@ -218,6 +220,7 @@ data class WalletUiState(
     val chainHeight: Long = 0L,
     val headerHeight: Long = 0L,
     val activeMiner: ActiveMinerBannerUi = ActiveMinerBannerUi(),
+    val savedMultisigVaultCount: Int = 0,
     val recentActivity: List<WalletActivityRowUi> = emptyList(),
     val isHistoryScanning: Boolean = false,
     val activeSheet: WalletSheetMode = WalletSheetMode.NONE,
@@ -238,6 +241,8 @@ interface WalletActions {
     fun onDismissSheet() {}
     fun onNavigateToCoinsActivity() {}
     fun onNavigateToCoinsUtxos() {}
+    fun onNavigateToMultisigVaults() {}
+    fun onOpenMultisigPairing() {}
     fun onNavigateToMiner() {}
     fun onNavigateToNode() {}
     fun onStopMinerQuick() {}
@@ -281,6 +286,7 @@ interface WalletActions {
     fun onByoeMixOsRngToggled(mix: Boolean) {}
     fun onCreateWalletSubmit() {}
     fun onBackupConfirmed() {}
+    fun onOpenRecoveryPhraseBackup() {}
     fun onRecoverModeChanged(isJson: Boolean) {}
     fun onRecoverMnemonicChanged(value: String) {}
     fun onRecoverJsonChanged(value: String) {}
