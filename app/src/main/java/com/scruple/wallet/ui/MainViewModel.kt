@@ -64,6 +64,8 @@ import com.scruple.wallet.ui.coins.TxIoItemUi
 import com.scruple.wallet.ui.coins.UtxoItemUi
 import com.scruple.wallet.ui.coins.VaultRecoveryMode
 import com.scruple.wallet.ui.coins.VaultRecoverySheetUi
+import com.scruple.wallet.ui.components.ScrupleDeepLink
+import com.scruple.wallet.ui.components.ScrupleDeepLinkParser
 import com.scruple.wallet.ui.components.ScrupleQrParser
 import com.scruple.wallet.ui.miner.MinerActions
 import com.scruple.wallet.ui.miner.MinerUiState
@@ -213,6 +215,8 @@ class MainViewModel(
     private var lanFinalVaultPollJob: Job? = null
     private var phoneLanServer: com.scruple.wallet.network.pairing.PhoneLanPairingServer? = null
     private var previewJob: Job? = null
+    private var deepLinkJob: Job? = null
+    private var pendingDeepLink: ScrupleDeepLink? = null
     private var lastSyncedTipHeight: Long = -1L
     private var lastSyncedWalletName: String? = null
     private var lastAppliedNetwork: Network? = null
@@ -376,10 +380,164 @@ class MainViewModel(
                 }
             }
         }
+
+        // Apply any queued `scruple:` deep link once the wallet is unlocked and any onboarding,
+        // unlock, or seed-backup sheet has closed (`WalletSheetMode.NONE`).
+        viewModelScope.launch {
+            combine(
+                container.walletRepository.state.map { it.isUnlocked }.distinctUntilChanged(),
+                _walletLocal.map { it.activeSheet }.distinctUntilChanged(),
+            ) { unlocked, sheet -> unlocked to sheet }
+                .collect { (unlocked, sheet) ->
+                    val queued = pendingDeepLink ?: return@collect
+                    if (unlocked && sheet == WalletSheetMode.NONE) {
+                        pendingDeepLink = null
+                        applyUnlockedDeepLink(queued)
+                    }
+                }
+        }
     }
 
     fun selectDestination(destination: ScrupleDestination) {
         _selectedDestination.value = destination
+    }
+
+    /**
+     * Handles an incoming external `scruple:` URI (e.g. from Android `ACTION_VIEW` deep links).
+     *
+     * Returns `true` if [rawUri] had the `scruple:` scheme and was handled (including invalid-link
+     * toast feedback), or `false` if it was not a `scruple:` URI.
+     */
+    fun onDeepLinkUri(rawUri: String?): Boolean {
+        val parsed = ScrupleDeepLinkParser.parse(rawUri) ?: return false
+        deepLinkJob?.cancel()
+        setQrScannerConfig(null)
+        _selectedDestination.value = ScrupleDestination.WALLET
+
+        when (parsed) {
+            is ScrupleDeepLink.Invalid -> {
+                postToast(parsed.reason)
+                return true
+            }
+            ScrupleDeepLink.OpenWallet -> {
+                pendingDeepLink = null
+                return true
+            }
+            is ScrupleDeepLink.Send,
+            ScrupleDeepLink.Receive,
+            -> {
+                val currentRepo = container.walletRepository.state.value
+                if (currentRepo.isUnlocked) {
+                    handleUnlockedOrDeferDuringBackup(parsed)
+                } else {
+                    deepLinkJob = viewModelScope.launch {
+                        val repoState = withContext(ioDispatcher) {
+                            container.walletRepository.ensureInitialized()
+                        }
+                        if (repoState.isUnlocked) {
+                            handleUnlockedOrDeferDuringBackup(parsed)
+                        } else {
+                            pendingDeepLink = parsed
+                            promptWalletAccessForDeepLink(repoState, parsed)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+    }
+
+    private fun handleUnlockedOrDeferDuringBackup(link: ScrupleDeepLink) {
+        val currentSheet = _walletLocal.value.activeSheet
+        if (currentSheet == WalletSheetMode.BACKUP || currentSheet == WalletSheetMode.VIEW_SEED_PHRASE) {
+            pendingDeepLink = link
+            postToast("Finish seed backup to continue Scruple link")
+        } else {
+            pendingDeepLink = null
+            applyUnlockedDeepLink(link)
+        }
+    }
+
+    private fun promptWalletAccessForDeepLink(repoState: WalletRepoState, link: ScrupleDeepLink) {
+        if (repoState.wallets.isEmpty()) {
+            walletActions.onOpenSheet(WalletSheetMode.CREATE)
+            postToast(
+                when (link) {
+                    is ScrupleDeepLink.Receive -> "Create or recover a wallet to receive XSL"
+                    else -> "Create or recover a wallet to continue Scruple payment"
+                },
+            )
+            return
+        }
+
+        val summaries = repoState.wallets.map { fileInfo ->
+            WalletSummaryUi(
+                id = fileInfo.name,
+                name = fileInfo.name,
+                filePath = fileInfo.file.absolutePath,
+                isEncrypted = fileInfo.encrypted,
+                isActive = fileInfo.name == repoState.activeWalletName,
+            )
+        }
+        val target = summaries.firstOrNull { it.isActive && it.isEncrypted }
+            ?: summaries.firstOrNull { it.isEncrypted }
+            ?: summaries.firstOrNull { it.isActive }
+            ?: summaries.firstOrNull()
+
+        if (target != null && !target.isEncrypted) {
+            walletActions.onSelectWallet(target)
+        } else {
+            _walletLocal.update {
+                it.copy(
+                    activeSheet = WalletSheetMode.UNLOCK,
+                    onboarding = WalletOnboardingUiState(unlockTarget = target),
+                )
+            }
+            postToast(
+                when (link) {
+                    is ScrupleDeepLink.Receive -> "Unlock wallet to view receive address"
+                    else -> "Unlock wallet to continue Scruple payment"
+                },
+            )
+        }
+    }
+
+    private fun applyUnlockedDeepLink(link: ScrupleDeepLink) {
+        _selectedDestination.value = ScrupleDestination.WALLET
+        when (link) {
+            is ScrupleDeepLink.Send -> openSendSheetFromDeepLink(link)
+            ScrupleDeepLink.Receive -> openReceiveSheet()
+            ScrupleDeepLink.OpenWallet -> Unit
+            is ScrupleDeepLink.Invalid -> postToast(link.reason)
+        }
+    }
+
+    private fun openSendSheetFromDeepLink(link: ScrupleDeepLink.Send) {
+        val presets = container.walletRepository.state.value.feePresets
+        val defaultRate = presets.normal.coerceAtLeast(ScrupleConstants.MIN_RELAY_FEE_PER_BYTE)
+        _walletLocal.update { cur ->
+            cur.copy(
+                activeSheet = WalletSheetMode.SEND,
+                sendRecipient = link.address.orEmpty(),
+                sendAmount = link.amount.orEmpty(),
+                sendMax = false,
+                sendFeeRateGrPerByte = defaultRate,
+                sendCustomFeeText = defaultRate.toString(),
+                sendUseCoinControl = false,
+                sendPreview = null,
+                sendPreviewError = null,
+                sendShowConfirm = false,
+            )
+        }
+        scheduleSendPreview()
+        val detail = link.label ?: link.message
+        val toast = when {
+            detail != null && link.address != null -> "Payment request: $detail"
+            link.address != null && link.amount != null -> "Loaded payment address & amount"
+            link.address != null -> "Loaded payment address"
+            else -> "Opened Send"
+        }
+        postToast(toast)
     }
 
     fun onQrScannerDismissed() {

@@ -1,6 +1,7 @@
 package com.scruple.wallet
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -32,7 +33,8 @@ import kotlinx.coroutines.launch
  * - Syncs edge-to-edge system bar styles to [ThemeMode]
  * - Dynamically enforces [WindowManager.LayoutParams.FLAG_SECURE] for screen-capture protection
  *   and sensitive mnemonic/passphrase sheets
- * - Requests `POST_NOTIFICATIONS` cleanly on Android 13+ when solo mining starts.
+ * - Requests `POST_NOTIFICATIONS` cleanly on Android 13+ when solo mining starts
+ * - Routes incoming `scruple:` `ACTION_VIEW` deep links to [MainViewModel].
  */
 class MainActivity : ComponentActivity() {
 
@@ -52,6 +54,10 @@ class MainActivity : ComponentActivity() {
             this,
             MainViewModel.Factory(container, memoryAssessment),
         )[MainViewModel::class.java]
+
+        if (savedInstanceState == null) {
+            handleDeepLinkIntent(intent)
+        }
 
         // Apply FLAG_SECURE immediately on launch and keep synced with ViewModel state.
         applyFlagSecure(mainViewModel.requireFlagSecure.value)
@@ -95,6 +101,18 @@ class MainActivity : ComponentActivity() {
                 ScrupleApp(viewModel = mainViewModel)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
+    }
+
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uriString = intent.dataString ?: return
+        mainViewModel.onDeepLinkUri(uriString)
     }
 
     private fun applyFlagSecure(enabled: Boolean) {

@@ -48,13 +48,14 @@ object ScrupleQrParser {
     }
 
     /**
-     * Strips ONLY explicit `scruple:` or `xsl:` URI schemes (with optional `//`),
+     * Strips ONLY explicit `scruple:`, `scruples:`, or `xsl:` URI schemes (with optional `//`),
      * while preserving legacy `xsl1:` and `xsl2:` address prefixes untouched.
      */
     private fun stripUriScheme(body: String): String {
         val lower = body.lowercase()
         val afterScheme = when {
             lower.startsWith("scruple:") -> body.substring("scruple:".length)
+            lower.startsWith("scruples:") -> body.substring("scruples:".length)
             lower.startsWith("xsl:") -> body.substring("xsl:".length)
             else -> return body
         }

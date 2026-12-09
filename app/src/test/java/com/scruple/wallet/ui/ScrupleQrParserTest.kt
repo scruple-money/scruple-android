@@ -69,6 +69,10 @@ class ScrupleQrParserTest {
             ScrupleQrParser.parse("xsl:$testAddr?amount=0.005"),
         )
         assertEquals(
+            ParsedScrupleQr(testAddr, "3.5"),
+            ScrupleQrParser.parse("scruples://$testAddr?amount=3.5"),
+        )
+        assertEquals(
             ParsedScrupleQr("", null),
             ScrupleQrParser.parse("   \n\t "),
         )

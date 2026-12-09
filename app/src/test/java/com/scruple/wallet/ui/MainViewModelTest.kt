@@ -721,6 +721,137 @@ class MainViewModelTest {
         assertTrue(allRows.drop(2).all { it.confirmed })
     }
 
+    @Test
+    fun deepLinkPrefillsSendAndResetsStaleStateWhenUnlocked() = runBlocking {
+        val (container, vm) = createContainer()
+        container.initialize(seedDefaultNodeIfEmpty = true)
+        container.walletRepository.createWallet(
+            name = "dl-unlocked",
+            entropy32 = ByteArray(32) { 0x41 },
+            passphrase = null,
+        ).getOrThrow()
+
+        vm.walletActions.onSelectNetwork("TESTNET")
+        waitUntil { vm.walletUiState.value.networkLabel == "TESTNET" }
+
+        // Put stale Send Max / amount / other-tab state in place first
+        vm.walletActions.onOpenSheet(WalletSheetMode.SEND)
+        vm.walletActions.onSendAmountChanged("999")
+        vm.walletActions.onSendMaxToggled()
+        vm.selectDestination(ScrupleDestination.COINS)
+        waitUntil {
+            vm.selectedDestination.value == ScrupleDestination.COINS &&
+                vm.walletUiState.value.sendState.sendMax
+        }
+
+        val testnetAddr = AddressCodec.formatBech32m(
+            Network.TESTNET,
+            ScrupleConstants.ADDR_VERSION_SQISIGN_L1,
+            ByteArray(32) { 0x55 },
+        )
+
+        // Payment link without amount clears stale sendMax and stale amount
+        assertTrue(vm.onDeepLinkUri("scruple:$testnetAddr"))
+        waitUntil {
+            vm.selectedDestination.value == ScrupleDestination.WALLET &&
+                vm.walletUiState.value.activeSheet == WalletSheetMode.SEND &&
+                vm.walletUiState.value.sendState.recipientInput == testnetAddr &&
+                vm.walletUiState.value.sendState.amountInput.isEmpty() &&
+                !vm.walletUiState.value.sendState.sendMax &&
+                !vm.walletUiState.value.sendState.showConfirmStep &&
+                vm.walletUiState.value.sendState.recipientValidation == RecipientValidationUi.VALID_V1_SINGLE_SIG
+        }
+
+        // Payment link with amount populates both recipient and amount cleanly
+        assertTrue(vm.onDeepLinkUri("scruple://$testnetAddr?amount=1.75&label=Espresso"))
+        waitUntil {
+            vm.walletUiState.value.activeSheet == WalletSheetMode.SEND &&
+                vm.walletUiState.value.sendState.recipientInput == testnetAddr &&
+                vm.walletUiState.value.sendState.amountInput == "1.75" &&
+                !vm.walletUiState.value.sendState.sendMax &&
+                !vm.walletUiState.value.sendState.showConfirmStep
+        }
+
+        // Wrong-network address opens Send safely with WRONG_NETWORK and disabled Review CTA
+        val mainnetAddr = AddressCodec.formatBech32m(
+            Network.MAINNET,
+            ScrupleConstants.ADDR_VERSION_SQISIGN_L1,
+            ByteArray(32) { 0x66 },
+        )
+        assertTrue(vm.onDeepLinkUri("scruple:$mainnetAddr?amount=2.0"))
+        waitUntil {
+            vm.walletUiState.value.activeSheet == WalletSheetMode.SEND &&
+                vm.walletUiState.value.sendState.recipientInput == mainnetAddr &&
+                vm.walletUiState.value.sendState.recipientValidation == RecipientValidationUi.WRONG_NETWORK &&
+                !vm.walletUiState.value.sendState.canReview
+        }
+    }
+
+    @Test
+    fun deepLinkQueuesThroughEncryptedWalletUnlockThenOpensSend() = runBlocking {
+        val (container, vm) = createContainer()
+        container.initialize(seedDefaultNodeIfEmpty = true)
+        container.walletRepository.createWallet(
+            name = "dl-locked",
+            entropy32 = ByteArray(32) { 0x71 },
+            passphrase = "secret-passphrase",
+        ).getOrThrow()
+        container.walletRepository.lockWallet()
+        waitUntil { !container.walletRepository.state.value.isUnlocked }
+
+        val mainnetAddr = AddressCodec.formatBech32m(
+            Network.MAINNET,
+            ScrupleConstants.ADDR_VERSION_SQISIGN_L1,
+            ByteArray(32) { 0x72 },
+        )
+
+        assertTrue(vm.onDeepLinkUri("scruple:$mainnetAddr?amount=3.25"))
+        waitUntil { vm.walletUiState.value.activeSheet == WalletSheetMode.UNLOCK }
+
+        // Unlock wallet — pending payment deep link should immediately open Send prefilled
+        vm.walletActions.onOnboardingPassphraseChanged("secret-passphrase")
+        vm.walletActions.onUnlockWalletSubmit()
+        waitUntil {
+            container.walletRepository.state.value.isUnlocked &&
+                vm.walletUiState.value.activeSheet == WalletSheetMode.SEND &&
+                vm.walletUiState.value.sendState.recipientInput == mainnetAddr &&
+                vm.walletUiState.value.sendState.amountInput == "3.25"
+        }
+    }
+
+    @Test
+    fun deepLinkHandlesOpenWalletReceiveInvalidAndNonScrupleUris() = runBlocking {
+        val (container, vm) = createContainer()
+        container.initialize(seedDefaultNodeIfEmpty = true)
+        container.walletRepository.createWallet(
+            name = "dl-actions",
+            entropy32 = ByteArray(32) { 0x81.toByte() },
+            passphrase = null,
+        ).getOrThrow()
+
+        // Non-scruple URIs return false and do not alter destination
+        vm.selectDestination(ScrupleDestination.NODE)
+        assertFalse(vm.onDeepLinkUri("https://scruple.org"))
+        assertEquals(ScrupleDestination.NODE, vm.selectedDestination.value)
+
+        // scruple://open brings user to Wallet tab without opening Send
+        assertTrue(vm.onDeepLinkUri("scruple://open"))
+        waitUntil {
+            vm.selectedDestination.value == ScrupleDestination.WALLET &&
+                vm.walletUiState.value.activeSheet == WalletSheetMode.NONE
+        }
+
+        // scruple://receive opens Receive sheet
+        assertTrue(vm.onDeepLinkUri("scruple://receive"))
+        waitUntil { vm.walletUiState.value.activeSheet == WalletSheetMode.RECEIVE }
+
+        // Invalid scruple: URI returns true and does not hijack into Send
+        vm.walletActions.onDismissSheet()
+        waitUntil { vm.walletUiState.value.activeSheet == WalletSheetMode.NONE }
+        assertTrue(vm.onDeepLinkUri("scruple:not-an-address"))
+        assertEquals(WalletSheetMode.NONE, vm.walletUiState.value.activeSheet)
+    }
+
     private fun okJson(resultJson: String): MockResponse =
         MockResponse()
             .setResponseCode(200)
