@@ -67,40 +67,67 @@ object MinerNotification {
     ): Notification {
         ensureChannel(context)
 
+        val activePool = telemetry.pool?.takeIf { telemetry.isPoolMode }
+        val poolLabel = activePool?.poolName?.takeIf { it.isNotBlank() } ?: "Pool"
+
         val title = when (telemetry.status) {
             MinerStatus.MINING -> {
-                if (telemetry.currentHeight > 0L) {
+                if (activePool != null) {
+                    if (telemetry.currentHeight > 0L) {
+                        "Pool · $poolLabel · #${telemetry.currentHeight}"
+                    } else {
+                        "Pool · $poolLabel"
+                    }
+                } else if (telemetry.currentHeight > 0L) {
                     "Scruple Mining · #${telemetry.currentHeight}"
                 } else {
                     "Scruple Mining"
                 }
             }
-            MinerStatus.INITIALIZING_RANDOMX -> "Initializing RandomX..."
-            MinerStatus.PAUSED -> "Scruple Miner Paused"
+            MinerStatus.INITIALIZING_RANDOMX -> {
+                if (activePool != null && !activePool.connected) {
+                    "Connecting to $poolLabel..."
+                } else {
+                    "Initializing RandomX..."
+                }
+            }
+            MinerStatus.PAUSED -> if (activePool != null) "Pool Miner Paused" else "Scruple Miner Paused"
             MinerStatus.PAUSED_THERMAL -> "Miner Paused · Thermal Limit"
             MinerStatus.PAUSED_BATTERY -> "Miner Paused · Waiting for Charger"
-            MinerStatus.ERROR -> "Scruple Miner Error"
+            MinerStatus.ERROR -> if (activePool != null) "Pool Miner Error" else "Scruple Miner Error"
             MinerStatus.IDLE -> context.getString(R.string.miner_channel_name)
         }
 
         val modeLabel = if (telemetry.fullMemoryActive) "Full 2 GB" else "Light 256 MB"
-        val blocksLabel = "${telemetry.blocksAccepted} block${if (telemetry.blocksAccepted == 1L) "" else "s"}"
+        val progressLabel = if (activePool != null) {
+            "${activePool.acceptedShares} share${if (activePool.acceptedShares == 1L) "" else "s"}"
+        } else {
+            "${telemetry.blocksAccepted} block${if (telemetry.blocksAccepted == 1L) "" else "s"}"
+        }
         val contentText = when (telemetry.status) {
             MinerStatus.MINING -> {
-                "${formatHashrate(telemetry.liveHashrateHps)} · $blocksLabel · $modeLabel"
+                "${formatHashrate(telemetry.liveHashrateHps)} · $progressLabel · $modeLabel"
             }
             MinerStatus.INITIALIZING_RANDOMX -> {
-                "Preparing RandomX memory ($modeLabel)..."
+                if (activePool != null && !activePool.connected) {
+                    "Connecting to $poolLabel (${activePool.workerName.ifBlank { "android" }})..."
+                } else {
+                    "Preparing RandomX memory ($modeLabel)..."
+                }
             }
             MinerStatus.PAUSED -> {
-                "Paused · $blocksLabel found this session"
+                if (activePool != null) {
+                    "Paused · $progressLabel accepted this session"
+                } else {
+                    "Paused · $progressLabel found this session"
+                }
             }
             MinerStatus.PAUSED_THERMAL -> {
                 val temp = telemetry.batteryTempC?.let { " (%.1f°C)".format(it) } ?: ""
                 "Cooling down$temp · auto-resumes when safe"
             }
             MinerStatus.PAUSED_BATTERY -> {
-                "Plug in charger to resume · $blocksLabel"
+                "Plug in charger to resume · $progressLabel"
             }
             MinerStatus.ERROR -> {
                 telemetry.lastError ?: "Mining encountered an error"

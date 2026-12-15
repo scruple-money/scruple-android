@@ -5,6 +5,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import androidx.compose.foundation.layout.Column
@@ -112,6 +113,15 @@ fun ScrupleApp(
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             runCatching { context.startActivity(chooser) }
+        }
+    }
+
+    LaunchedEffect(viewModel, context) {
+        viewModel.openUrlEvents.collect { url ->
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(viewIntent) }
         }
     }
 

@@ -51,6 +51,7 @@ import com.scruple.wallet.miner.MinerLogEntry
 import com.scruple.wallet.miner.MinerLogLevel
 import com.scruple.wallet.miner.MinerStatus
 import com.scruple.wallet.miner.MiningMode
+import com.scruple.wallet.miner.pool.MiningTargetMode
 import com.scruple.wallet.ui.components.MonoAddressRow
 import com.scruple.wallet.ui.components.ScrupleCard
 import com.scruple.wallet.ui.components.SectionHeader
@@ -129,22 +130,56 @@ fun MinerScreen(
             }
         }
 
-        // 1. Live Hashrate Hero Card
-        item(key = "hero") {
-            MinerHeroCard(state = state, actions = actions)
+        // Solo vs Pool mode switcher
+        item(key = "mode_tabs") {
+            SegmentedTabs(
+                options = listOf("Solo", "Pool"),
+                selectedIndex = if (state.targetMode == MiningTargetMode.POOL) 1 else 0,
+                onSelect = { idx ->
+                    if (!state.isRunningOrPaused) {
+                        actions.onSelectTargetMode(
+                            if (idx == 1) MiningTargetMode.POOL else MiningTargetMode.SOLO,
+                        )
+                    }
+                },
+            )
         }
 
-        // 2. Compact Session Stats Grid
-        item(key = "stats") {
-            MinerStatsGridCard(state = state)
+        if (state.targetMode == MiningTargetMode.POOL) {
+            // 1. Pool Live Hashrate & Connection Hero Card
+            item(key = "pool_hero") {
+                PoolHeroCard(state = state, actions = actions)
+            }
+
+            // 2. Saved Pools, pools.scruple.money Directory Link & Add/Edit Editor
+            item(key = "pool_profiles") {
+                PoolProfilesCard(state = state, actions = actions)
+            }
+
+            // 3. Lightweight Pool Stats (shown when a pool profile is selected)
+            if (state.pool.selectedPool != null) {
+                item(key = "pool_stats") {
+                    PoolStatsCard(state = state, actions = actions)
+                }
+            }
+        } else {
+            // 1. Live Hashrate Hero Card
+            item(key = "hero") {
+                MinerHeroCard(state = state, actions = actions)
+            }
+
+            // 2. Compact Session Stats Grid
+            item(key = "stats") {
+                MinerStatsGridCard(state = state)
+            }
+
+            // 3. Rotating Payout Address Card
+            item(key = "payout") {
+                MinerPayoutCard(state = state, actions = actions)
+            }
         }
 
-        // 3. Rotating Payout Address Card
-        item(key = "payout") {
-            MinerPayoutCard(state = state, actions = actions)
-        }
-
-        // 4. Configuration & Mobile Safety Guards
+        // 4. Configuration & Mobile Safety Guards (shared across Solo & Pool)
         item(key = "config") {
             MinerConfigCard(state = state, actions = actions)
         }

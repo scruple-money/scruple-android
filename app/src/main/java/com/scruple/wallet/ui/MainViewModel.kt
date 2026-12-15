@@ -32,6 +32,11 @@ import com.scruple.wallet.miner.MinerConfig
 import com.scruple.wallet.miner.MinerTelemetry
 import com.scruple.wallet.miner.MiningMode
 import com.scruple.wallet.miner.PayoutAddress
+import com.scruple.wallet.miner.pool.MiningTargetMode
+import com.scruple.wallet.miner.pool.PoolProtocol
+import com.scruple.wallet.miner.pool.PoolRestOverview
+import com.scruple.wallet.miner.pool.PoolUrlValidator
+import com.scruple.wallet.miner.pool.SavedPoolProfile
 import com.scruple.wallet.miner.pow.MemoryGuard
 import com.scruple.wallet.network.dto.AddressHistoryEntryDto
 import com.scruple.wallet.network.node.ConnectionStatus
@@ -69,6 +74,10 @@ import com.scruple.wallet.ui.components.ScrupleDeepLinkParser
 import com.scruple.wallet.ui.components.ScrupleQrParser
 import com.scruple.wallet.ui.miner.MinerActions
 import com.scruple.wallet.ui.miner.MinerUiState
+import com.scruple.wallet.ui.miner.PoolMinerUiState
+import com.scruple.wallet.ui.miner.PoolProfileDraftUi
+import com.scruple.wallet.ui.miner.PoolProfileItemUi
+import com.scruple.wallet.ui.miner.PoolWorkerItemUi
 import com.scruple.wallet.ui.node.NodeActions
 import com.scruple.wallet.ui.node.NodeBanItemUi
 import com.scruple.wallet.ui.node.NodeBlockItemUi
@@ -190,6 +199,9 @@ class MainViewModel(
     private val _shareEvents = MutableSharedFlow<ShareTextEvent>(extraBufferCapacity = 8)
     val shareEvents: SharedFlow<ShareTextEvent> = _shareEvents.asSharedFlow()
 
+    private val _openUrlEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val openUrlEvents: SharedFlow<String> = _openUrlEvents.asSharedFlow()
+
     private val _requestNotificationPermissionEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val requestNotificationPermissionEvents: SharedFlow<Unit> =
         _requestNotificationPermissionEvents.asSharedFlow()
@@ -198,6 +210,7 @@ class MainViewModel(
     private val _walletLocal = MutableStateFlow(WalletLocalState())
     private val _coinsLocal = MutableStateFlow(CoinsLocalState())
     private val _nodeLocal = MutableStateFlow(NodeLocalState())
+    private val _poolLocal = MutableStateFlow(PoolLocalState())
     private val _fallbackPayout = MutableStateFlow<PayoutAddress?>(null)
 
     private val vaultConfigs = java.util.concurrent.ConcurrentHashMap<String, MultisigConfig>()
@@ -216,6 +229,7 @@ class MainViewModel(
     private var phoneLanServer: com.scruple.wallet.network.pairing.PhoneLanPairingServer? = null
     private var previewJob: Job? = null
     private var deepLinkJob: Job? = null
+    private var poolStatsPollJob: Job? = null
     private var pendingDeepLink: ScrupleDeepLink? = null
     private var lastSyncedTipHeight: Long = -1L
     private var lastSyncedWalletName: String? = null
@@ -281,14 +295,44 @@ class MainViewModel(
         initialValue = CoinsUiState(),
     )
 
+    private val poolStatsBundle: StateFlow<PoolStatsBundle> = combine(
+        container.minerRepository.poolRestOverview,
+        container.minerRepository.poolRestError,
+        container.minerRepository.poolRestRefreshing,
+        _poolLocal,
+    ) { overview, err, refreshing, local ->
+        PoolStatsBundle(
+            overview = overview,
+            error = err,
+            refreshing = refreshing,
+            local = local,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = PoolStatsBundle(),
+    )
+
     val minerUiState: StateFlow<MinerUiState> = combine(
-        container.minerRepository.telemetry,
-        settingsState.map { it.minerPreferences }.distinctUntilChanged(),
-        container.walletRepository.state,
-        container.nodeManager.state,
-        _fallbackPayout,
-    ) { telemetry, minerPrefs, walletState, nodeState, fallbackPayout ->
-        buildMinerUiState(telemetry, minerPrefs, walletState, nodeState, fallbackPayout)
+        combine(
+            container.minerRepository.telemetry,
+            settingsState,
+            container.walletRepository.state,
+            container.nodeManager.state,
+            _fallbackPayout,
+        ) { telemetry, appSettings, walletState, nodeState, fallbackPayout ->
+            MinerBaseInputs(telemetry, appSettings, walletState, nodeState, fallbackPayout)
+        },
+        poolStatsBundle,
+    ) { base, poolBundle ->
+        buildMinerUiState(
+            telemetry = base.telemetry,
+            appSettings = base.appSettings,
+            walletState = base.walletState,
+            nodeState = base.nodeState,
+            fallbackPayout = base.fallbackPayout,
+            poolBundle = poolBundle,
+        )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -395,6 +439,43 @@ class MainViewModel(
                         applyUnlockedDeepLink(queued)
                     }
                 }
+        }
+
+        // Lightweight periodic pool REST stats refresh (only while viewing Pool tab or actively pool mining).
+        viewModelScope.launch {
+            combine(
+                _selectedDestination,
+                settingsState.map { Triple(it.miningTargetMode, it.poolProfiles, it.activePoolId) }.distinctUntilChanged(),
+                container.minerRepository.telemetry.map { it.isPoolMode && it.status.isRunningOrPaused }.distinctUntilChanged(),
+                _poolLocal.map { it.walletStatsOptInUrl }.distinctUntilChanged(),
+                container.walletRepository.state.map { it.activeNetwork to it.isUnlocked }.distinctUntilChanged(),
+            ) { dest, settingsTriple, poolActive, optInUrl, netPair ->
+                val (targetMode, profiles, activeId) = settingsTriple
+                val selected = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
+                val shouldPoll = selected != null && (poolActive || (dest == ScrupleDestination.MINER && targetMode == MiningTargetMode.POOL))
+                PoolPollSignal(
+                    shouldPoll = shouldPoll,
+                    profile = selected,
+                    includeWallet = poolActive || (selected != null && optInUrl == selected.url),
+                    network = netPair.first,
+                )
+            }.distinctUntilChanged().collect { signal ->
+                poolStatsPollJob?.cancel()
+                poolStatsPollJob = null
+                val profile = signal.profile
+                if (signal.shouldPoll && profile != null) {
+                    poolStatsPollJob = viewModelScope.launch(ioDispatcher) {
+                        while (true) {
+                            container.minerRepository.refreshPoolStats(
+                                profile = profile,
+                                includeWalletAddress = signal.includeWallet,
+                                expectedNetwork = signal.network,
+                            )
+                            delay(POOL_STATS_POLL_INTERVAL_MS)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3234,11 +3315,20 @@ class MainViewModel(
     // -----------------------------------------------------------------------
 
     val minerActions: MinerActions = MinerActions(
+        onSelectTargetMode = { targetMode ->
+            if (!container.minerRepository.isActive) {
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.setMiningTargetMode(targetMode)
+                }
+            }
+        },
         onStartContinuous = { startSoloMining(MiningMode.CONTINUOUS) },
         onStartSingleBlock = { startSoloMining(MiningMode.SINGLE_BLOCK) },
+        onStartPoolMining = { startPoolMining() },
         onStop = {
+            val wasPool = container.minerRepository.telemetry.value.isPoolMode
             container.minerRepository.stopMining()
-            postToast("Solo mining stopped")
+            postToast(if (wasPool) "Pool mining stopped" else "Solo mining stopped")
         },
         onPause = {
             container.minerRepository.pauseMining()
@@ -3290,6 +3380,136 @@ class MainViewModel(
                     }
                 }
             }
+        },
+        onSelectPool = { poolId ->
+            if (!container.minerRepository.isActive) {
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.selectActivePool(poolId).onFailure { err ->
+                        postToast(err.message ?: "Failed to select pool")
+                    }
+                }
+            }
+        },
+        onOpenAddPool = {
+            _poolLocal.update { cur ->
+                cur.copy(
+                    editorOpen = true,
+                    editingPoolId = null,
+                    draftName = "",
+                    draftUrl = "",
+                    draftWorker = PoolProtocol.DEFAULT_WORKER_NAME,
+                    draftCustomAddress = "",
+                )
+            }
+        },
+        onOpenEditPool = { poolId ->
+            val existing = settingsState.value.poolProfiles.firstOrNull { it.id == poolId }
+            if (existing != null) {
+                _poolLocal.update { cur ->
+                    cur.copy(
+                        editorOpen = true,
+                        editingPoolId = existing.id,
+                        draftName = existing.name,
+                        draftUrl = existing.url,
+                        draftWorker = existing.worker.ifBlank { PoolProtocol.DEFAULT_WORKER_NAME },
+                        draftCustomAddress = existing.customAddress,
+                    )
+                }
+            }
+        },
+        onCancelPoolEditor = {
+            _poolLocal.update { cur -> cur.copy(editorOpen = false, editingPoolId = null) }
+        },
+        onPoolDraftChanged = { name, url, worker, customAddress ->
+            _poolLocal.update { cur ->
+                cur.copy(
+                    draftName = name,
+                    draftUrl = url,
+                    draftWorker = worker,
+                    draftCustomAddress = customAddress,
+                )
+            }
+        },
+        onSavePoolProfile = {
+            val local = _poolLocal.value
+            val profile = SavedPoolProfile(
+                id = local.editingPoolId ?: UUID.randomUUID().toString(),
+                name = local.draftName,
+                url = local.draftUrl,
+                worker = local.draftWorker,
+                customAddress = local.draftCustomAddress,
+            )
+            viewModelScope.launch(ioDispatcher) {
+                container.minerRepository.savePoolProfile(profile, selectAsActive = true).fold(
+                    onSuccess = { saved ->
+                        _poolLocal.update { cur -> cur.copy(editorOpen = false, editingPoolId = null) }
+                        postToast("Saved pool '${saved.name}'")
+                    },
+                    onFailure = { err ->
+                        postToast(err.message ?: "Failed to save pool profile")
+                    },
+                )
+            }
+        },
+        onRemovePoolProfile = { poolId ->
+            if (!container.minerRepository.isActive) {
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.removePoolProfile(poolId).fold(
+                        onSuccess = {
+                            _poolLocal.update { cur ->
+                                if (cur.editingPoolId == poolId) {
+                                    cur.copy(editorOpen = false, editingPoolId = null)
+                                } else {
+                                    cur
+                                }
+                            }
+                            postToast("Removed pool profile")
+                        },
+                        onFailure = { err ->
+                            postToast(err.message ?: "Failed to remove pool profile")
+                        },
+                    )
+                }
+            }
+        },
+        onRefreshPoolStats = {
+            val settings = settingsState.value
+            val selected = settings.poolProfiles.firstOrNull { it.id == settings.activePoolId }
+                ?: settings.poolProfiles.firstOrNull()
+            if (selected != null) {
+                val tel = container.minerRepository.telemetry.value
+                val includeWallet = (tel.isPoolMode && tel.status.isRunningOrPaused) ||
+                    _poolLocal.value.walletStatsOptInUrl == selected.url
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.refreshPoolStats(
+                        profile = selected,
+                        includeWalletAddress = includeWallet,
+                        expectedNetwork = container.walletRepository.state.value.activeNetwork,
+                    ).onFailure { err ->
+                        postToast(err.message ?: "Failed to refresh pool stats")
+                    }
+                }
+            }
+        },
+        onLoadWalletPoolStats = {
+            val settings = settingsState.value
+            val selected = settings.poolProfiles.firstOrNull { it.id == settings.activePoolId }
+                ?: settings.poolProfiles.firstOrNull()
+            if (selected != null && !selected.isUnencryptedRemote) {
+                _poolLocal.update { it.copy(walletStatsOptInUrl = selected.url) }
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.refreshPoolStats(
+                        profile = selected,
+                        includeWalletAddress = true,
+                        expectedNetwork = container.walletRepository.state.value.activeNetwork,
+                    ).onFailure { err ->
+                        postToast(err.message ?: "Failed to load wallet pool stats")
+                    }
+                }
+            }
+        },
+        onOpenPoolsDirectory = {
+            _openUrlEvents.tryEmit(PoolProtocol.POOLS_DIRECTORY_URL)
         },
     )
 
@@ -3538,6 +3758,21 @@ class MainViewModel(
                 },
                 onFailure = { err ->
                     postToast(err.message ?: "Failed to start solo mining")
+                },
+            )
+        }
+    }
+
+    private fun startPoolMining() {
+        _requestNotificationPermissionEvents.tryEmit(Unit)
+        viewModelScope.launch(ioDispatcher) {
+            container.minerRepository.setMiningTargetMode(MiningTargetMode.POOL)
+            container.minerRepository.startPoolMining().fold(
+                onSuccess = { cfg ->
+                    postToast("Pool mining started (${cfg.threads} thread${if (cfg.threads == 1) "" else "s"})")
+                },
+                onFailure = { err ->
+                    postToast(err.message ?: "Failed to start pool mining")
                 },
             )
         }
@@ -3996,7 +4231,18 @@ class MainViewModel(
             isInitializing = miner.status == com.scruple.wallet.miner.MinerStatus.INITIALIZING_RANDOMX,
             hashrateHps = miner.liveHashrateHps.toLong(),
             blocksFoundSession = miner.blocksAccepted,
-            statusText = miner.status.name.lowercase(Locale.US).replace('_', ' '),
+            statusText = if (miner.isPoolMode) {
+                val p = miner.pool
+                val pName = p?.poolName?.takeIf { it.isNotBlank() } ?: "Pool"
+                val shares = p?.acceptedShares ?: 0L
+                if (p?.connected == true) {
+                    "Pool · $pName · $shares share${if (shares == 1L) "" else "s"}"
+                } else {
+                    "Pool · $pName · ${miner.status.name.lowercase(Locale.US).replace('_', ' ')}"
+                }
+            } else {
+                miner.status.name.lowercase(Locale.US).replace('_', ' ')
+            },
         )
 
         val recentActivity = mapHistoryRows(repo).take(6)
@@ -4844,17 +5090,178 @@ class MainViewModel(
 
     private fun buildMinerUiState(
         telemetry: MinerTelemetry,
-        prefs: MinerPreferences,
+        appSettings: AppSettings,
         walletState: WalletRepoState,
         nodeState: NodeConnectionState,
         fallbackPayout: PayoutAddress?,
+        poolBundle: PoolStatsBundle,
     ): MinerUiState {
+        val prefs = appSettings.minerPreferences
         val config = prefs.toMinerConfig(telemetry.mode)
         val walletActionLabel = if (walletState.wallets.isEmpty()) {
             "Create Wallet"
         } else {
             "Unlock Wallet"
         }
+        val activeTargetMode = if (telemetry.status.isRunningOrPaused) {
+            if (telemetry.isPoolMode) MiningTargetMode.POOL else MiningTargetMode.SOLO
+        } else {
+            appSettings.miningTargetMode
+        }
+
+        val savedPoolsUi = appSettings.poolProfiles.map { entry ->
+            PoolProfileItemUi(
+                id = entry.id,
+                name = entry.name,
+                url = entry.url,
+                worker = entry.worker,
+                customAddress = entry.customAddress,
+                isActive = entry.id == appSettings.activePoolId,
+                isTls = entry.isTls,
+                isUnencryptedRemote = entry.isUnencryptedRemote,
+            )
+        }
+        val selectedPool = savedPoolsUi.firstOrNull { it.isActive } ?: savedPoolsUi.firstOrNull()
+        val defaultWalletPoolAddr = if (walletState.isUnlocked) {
+            container.minerRepository.defaultPoolWalletPayoutAddress()
+        } else {
+            null
+        }
+
+        val local = poolBundle.local
+        val draftUrlTrimmed = local.draftUrl.trim()
+        val urlValidation = if (draftUrlTrimmed.isEmpty()) null else PoolUrlValidator.validatePoolUrl(draftUrlTrimmed)
+        val draftAddrTrimmed = local.draftCustomAddress.trim()
+        val addrValidation = if (draftAddrTrimmed.isEmpty()) {
+            null
+        } else {
+            runCatching { AddressCodec.parseAddressForNetwork(draftAddrTrimmed, walletState.activeNetwork) }
+        }
+        val draftUi = PoolProfileDraftUi(
+            editingPoolId = local.editingPoolId,
+            name = local.draftName,
+            url = local.draftUrl,
+            worker = local.draftWorker,
+            customAddress = local.draftCustomAddress,
+            isNameValid = local.draftName.trim().isNotEmpty(),
+            isUrlValid = urlValidation?.isSuccess == true,
+            isUrlTls = draftUrlTrimmed.startsWith("wss://", ignoreCase = true),
+            isUnencryptedRemoteUrl = urlValidation?.isSuccess == true &&
+                PoolUrlValidator.isUnencryptedRemotePoolUrl(draftUrlTrimmed),
+            isCustomAddressValid = addrValidation == null || addrValidation.isSuccess,
+            urlError = urlValidation?.exceptionOrNull()?.message,
+            addressError = addrValidation?.exceptionOrNull()?.message,
+        )
+
+        val isPoolActive = telemetry.isPoolMode && telemetry.status.isRunningOrPaused
+        val ws = telemetry.pool?.takeIf { isPoolActive }
+        val wsRawError = telemetry.pool?.lastError
+        val rest = poolBundle.overview?.takeIf { selectedPool == null || it.poolUrl == selectedPool.url }
+
+        val mergedPoolName = ws?.poolName?.takeIf { it.isNotBlank() }
+            ?: rest?.poolName?.takeIf { it.isNotBlank() }
+            ?: selectedPool?.name.orEmpty()
+        val mergedPoolUrl = ws?.poolUrl?.takeIf { it.isNotBlank() }
+            ?: selectedPool?.url.orEmpty()
+        val mergedFeeBps = ws?.feeBps?.takeIf { it > 0 } ?: rest?.feeBps ?: 0
+        val mergedMinPayout = ws?.minPayoutGrains?.takeIf { it > 0L } ?: rest?.minPayoutGrains ?: 0L
+        val mergedPending = when {
+            ws?.hasPendingGrains == true -> ws.pendingGrains
+            rest?.minerFound == true -> rest.minerPendingGrains
+            else -> ws?.pendingGrains ?: 0L
+        }
+        val mergedPaid = when {
+            ws?.hasPaidGrains == true -> ws.paidGrains
+            rest?.minerFound == true -> rest.minerPaidGrains
+            else -> ws?.paidGrains ?: 0L
+        }
+        val hasAccountStats = (ws?.hasPendingGrains == true) ||
+            (ws?.hasPaidGrains == true) ||
+            (rest?.minerFound == true)
+        val mergedAccepted = maxOf(ws?.acceptedShares ?: 0L, rest?.minerAcceptedShares ?: 0L)
+        val mergedRejected = maxOf(ws?.rejectedShares ?: 0L, rest?.minerRejectedShares ?: 0L)
+        val mergedBestDiff = maxOf(ws?.bestDifficulty ?: 0L, rest?.minerBestDifficulty ?: 0L)
+        val mergedShareDiff = ws?.shareDifficulty?.takeIf { it > 0L } ?: 0L
+        val mergedPoolHps = ws?.poolHps?.takeIf { it > 0L } ?: rest?.poolHashrateHps ?: 0L
+        val mergedPoolWorkers = ws?.poolWorkers?.takeIf { it > 0 } ?: rest?.activeWorkers ?: 0
+        val mergedPoolBlocks = maxOf(ws?.blocksFound ?: 0L, (rest?.blocksFound ?: 0).toLong())
+
+        val localWorkerName = selectedPool?.effectiveWorker ?: PoolProtocol.DEFAULT_WORKER_NAME
+        val workersUi = buildList {
+            val remote = rest?.minerWorkers.orEmpty().take(8)
+            var sawLocal = false
+            for (w in remote) {
+                val isLocal = isPoolActive && w.workerName.equals(localWorkerName, ignoreCase = true)
+                if (isLocal) sawLocal = true
+                add(
+                    PoolWorkerItemUi(
+                        workerName = w.workerName,
+                        reportedHps = if (isLocal && telemetry.liveHashrateRounded > 0L) {
+                            telemetry.liveHashrateRounded
+                        } else {
+                            w.reportedHps
+                        },
+                        shareDifficulty = if (isLocal && mergedShareDiff > 0L) mergedShareDiff else w.shareDifficulty,
+                        bestDifficulty = if (isLocal) maxOf(w.bestDifficulty, mergedBestDiff) else w.bestDifficulty,
+                        isThisDevice = isLocal,
+                    )
+                )
+            }
+            if (isPoolActive && !sawLocal) {
+                add(
+                    0,
+                    PoolWorkerItemUi(
+                        workerName = localWorkerName,
+                        reportedHps = telemetry.liveHashrateRounded,
+                        shareDifficulty = mergedShareDiff,
+                        bestDifficulty = mergedBestDiff,
+                        isThisDevice = true,
+                    )
+                )
+            }
+        }
+
+        val canLoadWalletStats = walletState.isUnlocked &&
+            !isPoolActive &&
+            selectedPool != null &&
+            selectedPool.customAddress.isBlank() &&
+            !selectedPool.isUnencryptedRemote &&
+            local.walletStatsOptInUrl != selectedPool.url
+
+        val poolUiState = PoolMinerUiState(
+            savedPools = savedPoolsUi,
+            selectedPoolId = selectedPool?.id,
+            defaultWalletPayoutAddress = defaultWalletPoolAddr,
+            editorOpen = local.editorOpen,
+            editorDraft = draftUi,
+            isPoolSessionActive = isPoolActive,
+            connectedWs = ws?.connected == true,
+            plaintextWs = (ws?.plaintextWs == true) || (selectedPool?.isUnencryptedRemote == true),
+            poolName = mergedPoolName,
+            poolUrl = mergedPoolUrl,
+            feeBps = mergedFeeBps,
+            minPayoutGrains = mergedMinPayout,
+            pendingGrains = mergedPending,
+            paidGrains = mergedPaid,
+            hasAccountStats = hasAccountStats,
+            acceptedShares = mergedAccepted,
+            rejectedShares = mergedRejected,
+            poolBlocksFound = mergedPoolBlocks,
+            shareDifficulty = mergedShareDiff,
+            bestDifficulty = mergedBestDiff,
+            poolHashrateHps = mergedPoolHps,
+            poolWorkers = mergedPoolWorkers,
+            poolNetworkSharePct = rest?.poolNetworkSharePct ?: 0.0,
+            estimatedNextBlockGrains = rest?.estimatedNextBlockGrains ?: 0L,
+            estimatedPplnsSharePct = rest?.estimatedPplnsSharePct ?: 0.0,
+            workers = workersUi,
+            restLoaded = rest != null,
+            isRefreshingStats = poolBundle.refreshing,
+            canLoadWalletStats = canLoadWalletStats,
+            wsError = if (telemetry.isPoolMode) (telemetry.lastError ?: wsRawError) else null,
+            restError = if (rest == null) poolBundle.error else null,
+        )
+
         return MinerUiState.fromTelemetry(
             telemetry = telemetry,
             config = config,
@@ -4865,6 +5272,8 @@ class MainViewModel(
             networkLabel = walletState.activeNetwork.name,
             fallbackPayoutIndex = fallbackPayout?.hdIndex,
             fallbackPayoutAddress = fallbackPayout?.displayAddress,
+            targetMode = activeTargetMode,
+            poolState = poolUiState,
         )
     }
 
@@ -5250,6 +5659,38 @@ class MainViewModel(
         val testConnectionResult: String? = null,
     )
 
+    private data class PoolLocalState(
+        val editorOpen: Boolean = false,
+        val editingPoolId: String? = null,
+        val draftName: String = "",
+        val draftUrl: String = "",
+        val draftWorker: String = PoolProtocol.DEFAULT_WORKER_NAME,
+        val draftCustomAddress: String = "",
+        val walletStatsOptInUrl: String? = null,
+    )
+
+    private data class PoolStatsBundle(
+        val overview: PoolRestOverview? = null,
+        val error: String? = null,
+        val refreshing: Boolean = false,
+        val local: PoolLocalState = PoolLocalState(),
+    )
+
+    private data class MinerBaseInputs(
+        val telemetry: MinerTelemetry,
+        val appSettings: AppSettings,
+        val walletState: WalletRepoState,
+        val nodeState: NodeConnectionState,
+        val fallbackPayout: PayoutAddress?,
+    )
+
+    private data class PoolPollSignal(
+        val shouldPoll: Boolean,
+        val profile: SavedPoolProfile?,
+        val includeWallet: Boolean,
+        val network: Network,
+    )
+
     class Factory(
         private val container: AppContainer,
         private val memoryAssessment: MemoryGuard.MemoryAssessment? = null,
@@ -5267,6 +5708,8 @@ class MainViewModel(
     }
 
     companion object {
+        private const val POOL_STATS_POLL_INTERVAL_MS = 20_000L
+
         private val SENSITIVE_SHEETS = setOf(
             WalletSheetMode.CREATE,
             WalletSheetMode.BACKUP,

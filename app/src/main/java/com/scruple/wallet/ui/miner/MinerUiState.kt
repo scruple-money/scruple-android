@@ -6,13 +6,117 @@ import com.scruple.wallet.miner.MinerLogEntry
 import com.scruple.wallet.miner.MinerStatus
 import com.scruple.wallet.miner.MinerTelemetry
 import com.scruple.wallet.miner.MiningMode
+import com.scruple.wallet.miner.pool.MiningTargetMode
+import com.scruple.wallet.miner.pool.PoolProtocol
 import com.scruple.wallet.miner.pow.MemoryGuard
+
+/**
+ * Saved mining pool profile item displayed in the Pool selector.
+ */
+@Immutable
+data class PoolProfileItemUi(
+    val id: String,
+    val name: String,
+    val url: String,
+    val worker: String,
+    val customAddress: String,
+    val isActive: Boolean,
+    val isTls: Boolean,
+    val isUnencryptedRemote: Boolean,
+) {
+    val effectiveWorker: String
+        get() = worker.trim().ifEmpty { PoolProtocol.DEFAULT_WORKER_NAME }
+}
+
+/**
+ * Draft form state for adding or editing a saved mining pool profile.
+ */
+@Immutable
+data class PoolProfileDraftUi(
+    val editingPoolId: String? = null,
+    val name: String = "",
+    val url: String = "",
+    val worker: String = PoolProtocol.DEFAULT_WORKER_NAME,
+    val customAddress: String = "",
+    val isNameValid: Boolean = false,
+    val isUrlValid: Boolean = false,
+    val isUrlTls: Boolean = false,
+    val isUnencryptedRemoteUrl: Boolean = false,
+    val isCustomAddressValid: Boolean = true,
+    val urlError: String? = null,
+    val addressError: String? = null,
+) {
+    val isEditing: Boolean get() = editingPoolId != null
+    val canSave: Boolean get() = isNameValid && isUrlValid && isCustomAddressValid
+}
+
+/**
+ * Lightweight connected worker row shown in the Pool view.
+ */
+@Immutable
+data class PoolWorkerItemUi(
+    val workerName: String,
+    val reportedHps: Long = 0L,
+    val shareDifficulty: Long = 0L,
+    val bestDifficulty: Long = 0L,
+    val isThisDevice: Boolean = false,
+)
+
+/**
+ * Lightweight pooled mining state combining live `scruple-pool-v1` WS telemetry with optional
+ * `/api/v1/stats` & `/api/v1/miner/{addr}` REST summaries.
+ */
+@Immutable
+data class PoolMinerUiState(
+    val savedPools: List<PoolProfileItemUi> = emptyList(),
+    val selectedPoolId: String? = null,
+    val defaultWalletPayoutAddress: String? = null,
+    val editorOpen: Boolean = false,
+    val editorDraft: PoolProfileDraftUi = PoolProfileDraftUi(),
+    val isPoolSessionActive: Boolean = false,
+    val connectedWs: Boolean = false,
+    val plaintextWs: Boolean = false,
+    val poolName: String = "",
+    val poolUrl: String = "",
+    val feeBps: Int = 0,
+    val minPayoutGrains: Long = 0L,
+    val pendingGrains: Long = 0L,
+    val paidGrains: Long = 0L,
+    val hasAccountStats: Boolean = false,
+    val acceptedShares: Long = 0L,
+    val rejectedShares: Long = 0L,
+    val poolBlocksFound: Long = 0L,
+    val shareDifficulty: Long = 0L,
+    val bestDifficulty: Long = 0L,
+    val poolHashrateHps: Long = 0L,
+    val poolWorkers: Int = 0,
+    val poolNetworkSharePct: Double = 0.0,
+    val estimatedNextBlockGrains: Long = 0L,
+    val estimatedPplnsSharePct: Double = 0.0,
+    val workers: List<PoolWorkerItemUi> = emptyList(),
+    val restLoaded: Boolean = false,
+    val isRefreshingStats: Boolean = false,
+    val canLoadWalletStats: Boolean = false,
+    val wsError: String? = null,
+    val restError: String? = null,
+    val poolsDirectoryUrl: String = PoolProtocol.POOLS_DIRECTORY_URL,
+) {
+    val selectedPool: PoolProfileItemUi?
+        get() = savedPools.firstOrNull { it.id == selectedPoolId } ?: savedPools.firstOrNull()
+
+    val effectivePayoutAddress: String?
+        get() {
+            val custom = selectedPool?.customAddress?.trim().orEmpty()
+            return if (custom.isNotEmpty()) custom else defaultWalletPayoutAddress
+        }
+}
 
 /**
  * Immutable UI state for the Mine tab, aligned directly with [MinerTelemetry] and [MinerConfig].
  */
 @Immutable
 data class MinerUiState(
+    val targetMode: MiningTargetMode = MiningTargetMode.SOLO,
     val status: MinerStatus = MinerStatus.IDLE,
     val mode: MiningMode = MiningMode.CONTINUOUS,
     val liveHashrateHps: Double = 0.0,
@@ -47,10 +151,19 @@ data class MinerUiState(
     val nodeConnected: Boolean = false,
     val networkLabel: String = "MAINNET",
     val logs: List<MinerLogEntry> = emptyList(),
+    val pool: PoolMinerUiState = PoolMinerUiState(),
 ) {
     val isRunningOrPaused: Boolean get() = status.isRunningOrPaused
     val isPaused: Boolean get() = status.isPaused
+    val isSoloSessionActive: Boolean get() = isRunningOrPaused && mode != MiningMode.POOL
+    val isPoolSessionActive: Boolean get() = isRunningOrPaused && mode == MiningMode.POOL
     val canStartMining: Boolean get() = !isRunningOrPaused && walletReady && nodeConnected
+    val canStartPoolMining: Boolean
+        get() {
+            if (isRunningOrPaused) return false
+            val selected = pool.selectedPool ?: return false
+            return walletReady || selected.customAddress.isNotBlank()
+        }
 
     companion object {
         fun fromTelemetry(
@@ -63,11 +176,14 @@ data class MinerUiState(
             networkLabel: String = "MAINNET",
             fallbackPayoutIndex: Int? = null,
             fallbackPayoutAddress: String? = null,
+            targetMode: MiningTargetMode = MiningTargetMode.SOLO,
+            poolState: PoolMinerUiState = PoolMinerUiState(),
         ): MinerUiState {
             val totalRamGb = memoryAssessment?.totalRamBytes
                 ?.takeIf { it > 0L }
                 ?.let { it.toDouble() / (1024.0 * 1024.0 * 1024.0) }
             return MinerUiState(
+                targetMode = targetMode,
                 status = telemetry.status,
                 mode = telemetry.mode,
                 liveHashrateHps = telemetry.liveHashrateHps,
@@ -102,6 +218,7 @@ data class MinerUiState(
                 nodeConnected = nodeConnected,
                 networkLabel = networkLabel,
                 logs = telemetry.logs,
+                pool = poolState,
             )
         }
     }
@@ -112,8 +229,10 @@ data class MinerUiState(
  */
 @Immutable
 data class MinerActions(
+    val onSelectTargetMode: (MiningTargetMode) -> Unit = {},
     val onStartContinuous: () -> Unit = {},
     val onStartSingleBlock: () -> Unit = {},
+    val onStartPoolMining: () -> Unit = {},
     val onStop: () -> Unit = {},
     val onPause: () -> Unit = {},
     val onResume: () -> Unit = {},
@@ -123,4 +242,14 @@ data class MinerActions(
     val onPauseOnThermalChanged: (Boolean) -> Unit = {},
     val onCopyPayoutAddress: (String) -> Unit = {},
     val onOpenWallet: () -> Unit = {},
+    val onSelectPool: (String) -> Unit = {},
+    val onOpenAddPool: () -> Unit = {},
+    val onOpenEditPool: (String) -> Unit = {},
+    val onCancelPoolEditor: () -> Unit = {},
+    val onPoolDraftChanged: (name: String, url: String, worker: String, customAddress: String) -> Unit = { _, _, _, _ -> },
+    val onSavePoolProfile: () -> Unit = {},
+    val onRemovePoolProfile: (String) -> Unit = {},
+    val onRefreshPoolStats: () -> Unit = {},
+    val onLoadWalletPoolStats: () -> Unit = {},
+    val onOpenPoolsDirectory: () -> Unit = {},
 )

@@ -21,6 +21,8 @@ object PowTarget {
     const val RANDOMX_EPOCH_LAG = 64L
 
     private val MAX_U256: BigInteger = BigInteger.ONE.shiftLeft(256).subtract(BigInteger.ONE)
+    private val TWO_POW_64: BigInteger = BigInteger.ONE.shiftLeft(64)
+    private val MAX_U256_BYTES: ByteArray = ByteArray(HASH_SIZE) { 0xff.toByte() }
 
     /**
      * Decode compact `target_bits` (Bitcoin nBits style) into a non-zero 32-byte big-endian target.
@@ -157,6 +159,63 @@ object PowTarget {
     }
 
     fun workFromBits(targetBits: UInt): BigInteger = workFromBits(targetBits.toInt())
+
+    /**
+     * Convert an integer "1-in-N" pool share difficulty into a 32-byte big-endian 256-bit target
+     * (`floor(U256::MAX / difficulty)`), matching `difficulty_to_target` in `scruple/src/pow.rs`.
+     */
+    fun difficultyToTarget(difficulty: ULong): ByteArray {
+        if (difficulty <= 1uL) {
+            return MAX_U256_BYTES.copyOf()
+        }
+        val divBytes = ByteArray(8)
+        for (i in 0 until 8) {
+            divBytes[7 - i] = ((difficulty shr (i * 8)) and 0xFFuL).toByte()
+        }
+        val quotient = MAX_U256.divide(BigInteger(1, divBytes))
+        return bigIntegerToUnsigned32Bytes(quotient)
+    }
+
+    fun difficultyToTarget(difficulty: Long): ByteArray =
+        difficultyToTarget(if (difficulty <= 1L) 1uL else difficulty.toULong())
+
+    /**
+     * Return the effective share target for pool mining: never harder than the network block
+     * target, so a valid mainnet/testnet/devnet block hash is always accepted as a share.
+     * Matches `effective_share_target` in `scruple/src/pow.rs` bit-for-bit.
+     */
+    fun effectiveShareTarget(shareDifficulty: ULong, networkTargetBits: Int): ByteArray {
+        val netTarget = bitsToTarget(networkTargetBits)
+        val diffTarget = difficultyToTarget(if (shareDifficulty == 0uL) 1uL else shareDifficulty)
+        return if (compareUnsigned256(diffTarget, netTarget) >= 0) diffTarget else netTarget
+    }
+
+    fun effectiveShareTarget(shareDifficulty: Long, networkTargetBits: Int): ByteArray =
+        effectiveShareTarget(if (shareDifficulty <= 0L) 1uL else shareDifficulty.toULong(), networkTargetBits)
+
+    /**
+     * Approximate 1-in-N difficulty achieved by `hash` from its first 64 big-endian bits,
+     * matching `hash_difficulty_approx` in `scruple/src/pow.rs` (clamped to [Long.MAX_VALUE]).
+     */
+    fun hashDifficultyApprox(hash: ByteArray): Long {
+        require(hash.size == HASH_SIZE) { "hash must be $HASH_SIZE bytes, got ${hash.size}" }
+        val hi = BigInteger(1, hash.copyOfRange(0, 8))
+        if (hi.signum() == 0) {
+            return Long.MAX_VALUE
+        }
+        val approx = TWO_POW_64.divide(hi)
+        val maxLong = BigInteger.valueOf(Long.MAX_VALUE)
+        return if (approx >= maxLong) Long.MAX_VALUE else approx.toLong()
+    }
+
+    private fun bigIntegerToUnsigned32Bytes(value: BigInteger): ByteArray {
+        val raw = value.toByteArray()
+        val out = ByteArray(HASH_SIZE)
+        val srcStart = if (raw.size > HASH_SIZE && raw[0] == 0.toByte()) raw.size - HASH_SIZE else 0
+        val len = (raw.size - srcStart).coerceAtMost(HASH_SIZE)
+        System.arraycopy(raw, srcStart, out, HASH_SIZE - len, len)
+        return out
+    }
 
     /**
      * Format compact `target_bits` as canonical lowercase `0x%08x`.

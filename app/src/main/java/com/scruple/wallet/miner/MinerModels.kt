@@ -1,16 +1,20 @@
 package com.scruple.wallet.miner
 
+import com.scruple.wallet.miner.pool.PoolLiveTelemetry
 import com.scruple.wallet.miner.pow.PowTarget
 
 /**
- * Solo mining execution mode mirroring `scruple-gui` (`gui/src/miner.rs`).
+ * Mining execution mode mirroring `scruple-gui` (`gui/src/miner.rs`).
  */
 enum class MiningMode {
-    /** Continuously mine blocks, rotating to a fresh unused even payout address after each accepted block. */
+    /** Continuously mine solo blocks, rotating to a fresh unused even payout address after each accepted block. */
     CONTINUOUS,
 
-    /** Mine until one block is found and accepted (or cancelled), rotating payout address strictly on acceptance. */
+    /** Mine solo until one block is found and accepted (or cancelled), rotating payout address strictly on acceptance. */
     SINGLE_BLOCK,
+
+    /** Continuously mine shares against a `scruple-pool-v1` WebSocket pool server. */
+    POOL,
 }
 
 /**
@@ -125,8 +129,10 @@ data class MinerTelemetry(
     val thermalStatus: Int = 0,
     val lastError: String? = null,
     val logs: List<MinerLogEntry> = emptyList(),
+    val pool: PoolLiveTelemetry? = null,
 ) {
     val liveHashrateRounded: Long get() = liveHashrateHps.toLong()
+    val isPoolMode: Boolean get() = mode == MiningMode.POOL
 }
 
 /**
