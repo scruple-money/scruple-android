@@ -1,5 +1,7 @@
 package com.scruple.wallet.data.settings
 
+import com.scruple.wallet.miner.pool.MiningTargetMode
+import com.scruple.wallet.miner.pool.SavedPoolProfile
 import com.scruple.wallet.network.node.NodeProfile
 import kotlinx.serialization.Serializable
 
@@ -37,5 +39,8 @@ data class AppSettings(
     val activeNodeId: String? = null,
     val activeWalletFilename: String? = null,
     val themeMode: ThemeMode = ThemeMode.DARK,
-    val minerPreferences: MinerPreferences = MinerPreferences()
+    val minerPreferences: MinerPreferences = MinerPreferences(),
+    val poolProfiles: List<SavedPoolProfile> = emptyList(),
+    val activePoolId: String? = null,
+    val miningTargetMode: MiningTargetMode = MiningTargetMode.SOLO,
 )

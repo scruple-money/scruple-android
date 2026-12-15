@@ -3,7 +3,11 @@ package com.scruple.wallet.data.repository
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import com.scruple.wallet.BuildConfig
 import com.scruple.wallet.core.codec.HexCodec
+import com.scruple.wallet.core.crypto.AddressCodec
+import com.scruple.wallet.core.params.Network
+import com.scruple.wallet.core.params.ScrupleConstants
 import com.scruple.wallet.data.settings.MinerPreferences
 import com.scruple.wallet.data.settings.SettingsRepository
 import com.scruple.wallet.miner.BlockSubmissionResult
@@ -15,13 +19,23 @@ import com.scruple.wallet.miner.MinerTelemetry
 import com.scruple.wallet.miner.MinerWorkSource
 import com.scruple.wallet.miner.MiningMode
 import com.scruple.wallet.miner.PayoutAddress
+import com.scruple.wallet.miner.pool.MiningTargetMode
+import com.scruple.wallet.miner.pool.OkHttpPoolRestClient
+import com.scruple.wallet.miner.pool.PoolMineConfig
+import com.scruple.wallet.miner.pool.PoolProtocol
+import com.scruple.wallet.miner.pool.PoolRestApi
+import com.scruple.wallet.miner.pool.PoolRestOverview
+import com.scruple.wallet.miner.pool.PoolUrlValidator
+import com.scruple.wallet.miner.pool.SavedPoolProfile
 import com.scruple.wallet.miner.service.MinerForegroundService
 import com.scruple.wallet.network.dto.MineResultDto
 import com.scruple.wallet.network.node.NodeManager
 import com.scruple.wallet.network.rpc.ScrupleRpcApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Bridges [MinerController] and [MinerForegroundService] with live node RPC ([NodeManager]),
@@ -44,9 +58,19 @@ class MinerRepository(
     private val minerController: MinerController,
     private val appContext: Context? = null,
     private val useForegroundService: Boolean = (appContext != null),
+    private val poolRestApi: PoolRestApi = OkHttpPoolRestClient(),
 ) : MinerWorkSource {
 
-    /** Live solo miner telemetry stream from the single shared [MinerController]. */
+    private val _poolRestOverview = MutableStateFlow<PoolRestOverview?>(null)
+    val poolRestOverview: StateFlow<PoolRestOverview?> = _poolRestOverview.asStateFlow()
+
+    private val _poolRestError = MutableStateFlow<String?>(null)
+    val poolRestError: StateFlow<String?> = _poolRestError.asStateFlow()
+
+    private val _poolRestRefreshing = MutableStateFlow(false)
+    val poolRestRefreshing: StateFlow<Boolean> = _poolRestRefreshing.asStateFlow()
+
+    /** Live solo/pool miner telemetry stream from the single shared [MinerController]. */
     val telemetry: StateFlow<MinerTelemetry>
         get() = minerController.telemetry
 
@@ -58,7 +82,19 @@ class MinerRepository(
     val preferences: Flow<MinerPreferences>
         get() = settingsRepository.minerPreferencesFlow
 
-    /** Whether a solo mining session is currently active or paused. */
+    /** Persisted saved mining pool profiles stream. */
+    val poolProfiles: Flow<List<SavedPoolProfile>>
+        get() = settingsRepository.poolProfilesFlow
+
+    /** Persisted active mining pool profile ID stream. */
+    val activePoolId: Flow<String?>
+        get() = settingsRepository.activePoolIdFlow
+
+    /** Persisted Solo vs Pool target mode stream. */
+    val miningTargetMode: Flow<MiningTargetMode>
+        get() = settingsRepository.miningTargetModeFlow
+
+    /** Whether a solo or pool mining session is currently active or paused. */
     val isActive: Boolean
         get() = telemetry.value.status.isRunningOrPaused
 
@@ -169,6 +205,209 @@ class MinerRepository(
         throw e
     } catch (t: Throwable) {
         Result.failure(t)
+    }
+
+    // -----------------------------------------------------------------------
+    // Pool Mining Profiles, Session Lifecycle & Lightweight REST Stats
+    // -----------------------------------------------------------------------
+
+    /**
+     * Resolve the stable primary receive address (first non-change key, Bech32m for active network)
+     * used as the default pool payout address when a pool profile leaves `customAddress` blank.
+     * Matches `default_pool_wallet_payout_address()` in `scruple-gui`.
+     */
+    fun defaultPoolWalletPayoutAddress(): String? {
+        val walletState = walletRepository.state.value
+        val wallet = walletState.activeWallet ?: return null
+        val key = wallet.keys.firstOrNull { !it.isChange } ?: wallet.keys.firstOrNull() ?: return null
+        return runCatching {
+            AddressCodec.formatBech32m(
+                walletState.activeNetwork,
+                ScrupleConstants.ADDR_VERSION_SQISIGN_L1,
+                key.addrHashBytes(),
+            )
+        }.getOrElse { key.address }
+    }
+
+    suspend fun setMiningTargetMode(mode: MiningTargetMode) {
+        settingsRepository.setMiningTargetMode(mode)
+    }
+
+    suspend fun savePoolProfile(
+        profile: SavedPoolProfile,
+        selectAsActive: Boolean = true,
+    ): Result<SavedPoolProfile> = try {
+        val cleanName = PoolUrlValidator.sanitizePoolDisplayStr(profile.name, 48)
+        require(cleanName.isNotEmpty()) { "Pool display name is required" }
+        val normalizedUrl = PoolUrlValidator.validatePoolUrl(profile.url).getOrThrow()
+        val cleanAddr = profile.customAddress.trim()
+        if (cleanAddr.isNotEmpty()) {
+            val activeNet = walletRepository.state.value.activeNetwork
+            AddressCodec.parseAddressForNetwork(cleanAddr, activeNet)
+        }
+        val cleanProfile = profile.copy(
+            name = cleanName,
+            url = normalizedUrl,
+            worker = PoolUrlValidator.sanitizePoolDisplayStr(profile.worker, 32),
+            customAddress = cleanAddr,
+        )
+
+        val settings = settingsRepository.getSettings()
+        val existingIdx = settings.poolProfiles.indexOfFirst { it.id == cleanProfile.id }
+        val updated = if (existingIdx >= 0) {
+            settings.poolProfiles.toMutableList().apply { set(existingIdx, cleanProfile) }
+        } else {
+            settings.poolProfiles + cleanProfile
+        }
+        val nextActiveId = if (selectAsActive) cleanProfile.id else (settings.activePoolId ?: cleanProfile.id)
+        settingsRepository.savePoolProfiles(updated, nextActiveId)
+        Result.success(cleanProfile)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    suspend fun removePoolProfile(poolId: String): Result<Unit> = try {
+        val settings = settingsRepository.getSettings()
+        val remaining = settings.poolProfiles.filterNot { it.id == poolId }
+        val nextActiveId = if (settings.activePoolId == poolId) {
+            remaining.firstOrNull()?.id
+        } else {
+            settings.activePoolId
+        }
+        settingsRepository.savePoolProfiles(remaining, nextActiveId)
+        if (_poolRestOverview.value != null && settings.poolProfiles.firstOrNull { it.id == poolId }?.url == _poolRestOverview.value?.poolUrl) {
+            _poolRestOverview.value = null
+            _poolRestError.value = null
+        }
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    suspend fun selectActivePool(poolId: String): Result<SavedPoolProfile> = try {
+        val settings = settingsRepository.getSettings()
+        val target = settings.poolProfiles.firstOrNull { it.id == poolId }
+            ?: throw IllegalArgumentException("Pool profile not found")
+        settingsRepository.setActivePoolId(target.id)
+        if (_poolRestOverview.value?.poolUrl != target.url) {
+            _poolRestOverview.value = null
+            _poolRestError.value = null
+        }
+        Result.success(target)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    /**
+     * Start pooled RandomX mining against [profile] (or the currently active saved pool).
+     * Unlike solo mining, pooled mining does NOT require an active RPC node connection; it only
+     * requires a valid saved pool and either a custom payout address or an unlocked wallet.
+     */
+    suspend fun startPoolMining(
+        profile: SavedPoolProfile? = null,
+        configOverride: MinerConfig? = null,
+    ): Result<MinerConfig> = try {
+        val settings = settingsRepository.getSettings()
+        val targetProfile = profile
+            ?: settings.poolProfiles.firstOrNull { it.id == settings.activePoolId }
+            ?: settings.poolProfiles.firstOrNull()
+            ?: throw IllegalStateException("Add or select a mining pool first")
+
+        val normalizedUrl = PoolUrlValidator.validatePoolUrl(targetProfile.url).getOrThrow()
+        val activeNetwork = walletRepository.state.value.activeNetwork
+
+        val customAddr = targetProfile.customAddress.trim()
+        val rewardAddress = if (customAddr.isNotEmpty()) {
+            AddressCodec.parseAddressForNetwork(customAddr, activeNetwork)
+            customAddr
+        } else {
+            ensureWalletReadyForMining()
+            defaultPoolWalletPayoutAddress()
+                ?: throw IllegalStateException("Wallet has no receive address available for pool payout")
+        }
+
+        val prefs = settings.minerPreferences
+        val resolvedConfig = (configOverride ?: prefs.toMinerConfig(MiningMode.POOL))
+            .copy(mode = MiningMode.POOL)
+        val poolConfig = PoolMineConfig(
+            poolId = targetProfile.id,
+            poolName = targetProfile.name,
+            poolUrl = normalizedUrl,
+            rewardAddress = rewardAddress,
+            workerName = targetProfile.effectiveWorkerName,
+            expectedNetwork = activeNetwork,
+            agent = "scruple-android/${BuildConfig.VERSION_NAME}",
+        )
+
+        if (useForegroundService && appContext != null && prefs.backgroundNotification) {
+            MinerForegroundService.registerControllerProvider { minerController }
+            val intent = MinerForegroundService.createStartPoolIntent(
+                context = appContext,
+                poolConfig = poolConfig,
+                config = resolvedConfig,
+            )
+            ContextCompat.startForegroundService(appContext, intent)
+        } else {
+            minerController.startPool(poolConfig = poolConfig, config = resolvedConfig)
+        }
+        Result.success(resolvedConfig)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    /**
+     * Fetch lightweight pool stats (`/api/v1/stats` and optionally `/api/v1/miner/{addr}`).
+     * Privacy guard: wallet address is only queried over REST when [includeWalletAddress] is true
+     * and the pool endpoint is not an unencrypted remote `ws://` URL (or when a custom payout
+     * address was explicitly saved on the profile).
+     */
+    suspend fun refreshPoolStats(
+        profile: SavedPoolProfile,
+        includeWalletAddress: Boolean = false,
+        expectedNetwork: Network = walletRepository.state.value.activeNetwork,
+    ): Result<PoolRestOverview> {
+        _poolRestRefreshing.value = true
+        return try {
+            val customAddr = profile.customAddress.trim()
+            val lookupAddress = when {
+                customAddr.isNotEmpty() -> customAddr
+                includeWalletAddress && !profile.isUnencryptedRemote -> defaultPoolWalletPayoutAddress()
+                else -> null
+            }
+            val result = poolRestApi.fetchOverview(
+                poolUrl = profile.url,
+                payoutAddress = lookupAddress,
+                expectedNetwork = expectedNetwork,
+            )
+            result.fold(
+                onSuccess = { overview ->
+                    _poolRestOverview.value = overview
+                    _poolRestError.value = null
+                },
+                onFailure = { err ->
+                    _poolRestError.value = PoolUrlValidator.sanitizePoolDisplayStr(
+                        err.message ?: err::class.simpleName ?: "Pool stats unavailable",
+                        160,
+                    )
+                },
+            )
+            result
+        } finally {
+            _poolRestRefreshing.value = false
+        }
+    }
+
+    fun clearPoolStatsCache() {
+        _poolRestOverview.value = null
+        _poolRestError.value = null
     }
 
     fun pauseMining(reason: String = "Mining paused by user.") {
