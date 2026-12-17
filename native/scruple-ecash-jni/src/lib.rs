@@ -22,7 +22,7 @@ fn format_wallet_error(err: &WalletError) -> String {
             status: 401,
             code: 1007,
             ..
-        } => "Deposit claim authorization failed (HTTP 401, code 1007): this deposit belongs to a different wallet or recovery phrase.".to_string(),
+        } => "Deposit claim authorization failed (HTTP 401, code 1007): missing or invalid claim signature, or this deposit belongs to a different wallet or recovery phrase.".to_string(),
         WalletError::InvalidResponse(msg) if msg.contains("has no bound claim_pubkey") => {
             "This pending deposit was created before the mint security upgrade and cannot be claimed automatically. Contact the mint operator for recovery.".to_string()
         }
@@ -1667,15 +1667,27 @@ mod tests {
             // Lexicographical quote_id order deliberately disagrees with chronological order.
             data.pending_mint_quotes.insert(
                 "mq_ffffffffffffffffffffffffffffffff".into(),
-                make_rec("mq_ffffffffffffffffffffffffffffffff", 1_700_000_100, Some(0)),
+                make_rec(
+                    "mq_ffffffffffffffffffffffffffffffff",
+                    1_700_000_100,
+                    Some(0),
+                ),
             );
             data.pending_mint_quotes.insert(
                 "mq_00000000000000000000000000000001".into(),
-                make_rec("mq_00000000000000000000000000000001", 1_700_000_300, Some(2)),
+                make_rec(
+                    "mq_00000000000000000000000000000001",
+                    1_700_000_300,
+                    Some(2),
+                ),
             );
             data.pending_mint_quotes.insert(
                 "mq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                make_rec("mq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1_700_000_300, Some(1)),
+                make_rec(
+                    "mq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    1_700_000_300,
+                    Some(1),
+                ),
             );
             data.pending_mint_quotes.insert(
                 "mq_55555555555555555555555555555555".into(),
@@ -1711,7 +1723,26 @@ mod tests {
         };
         let auth_msg = format_wallet_error(&auth_err);
         assert!(auth_msg.contains("401") && auth_msg.contains("1007"));
+        assert!(auth_msg.contains("missing or invalid claim signature"));
         assert!(auth_msg.contains("different wallet or recovery phrase"));
+
+        // Non-1007 HTTP 401 (e.g., generic unauthorized code 1000) must NOT be misclassified
+        // as MINT_AUTH_FAILED.
+        let other_401 = WalletError::Api {
+            status: 401,
+            code: 1000,
+            detail: "unauthorized".into(),
+        };
+        let other_401_msg = format_wallet_error(&other_401);
+        assert_eq!(other_401_msg, other_401.to_string());
+        assert!(!other_401_msg.contains("Deposit claim authorization failed"));
+
+        let non_401_1007 = WalletError::Api {
+            status: 400,
+            code: 1007,
+            detail: "bad request".into(),
+        };
+        assert_eq!(format_wallet_error(&non_401_1007), non_401_1007.to_string());
 
         let legacy_err = WalletError::InvalidResponse(
             "mint quote mq_legacy has no bound claim_pubkey and cannot be minted".into(),
@@ -1720,11 +1751,23 @@ mod tests {
         assert!(legacy_msg.contains("before the mint security upgrade"));
         assert!(legacy_msg.contains("mint operator"));
 
+        let other_invalid_resp = WalletError::InvalidResponse("unexpected gateway payload".into());
+        assert_eq!(
+            format_wallet_error(&other_invalid_resp),
+            other_invalid_resp.to_string()
+        );
+
         let owner_err = WalletError::InvalidArgument(
             "wallet does not own the SQIsign claim_pubkey bound to mint quote mq_other".into(),
         );
         let owner_msg = format_wallet_error(&owner_err);
         assert!(owner_msg.contains("does not own this deposit quote"));
+
+        let other_invalid_arg = WalletError::InvalidArgument("mint amount below dust floor".into());
+        assert_eq!(
+            format_wallet_error(&other_invalid_arg),
+            other_invalid_arg.to_string()
+        );
 
         let other_err = WalletError::Timeout("timed out".into());
         assert_eq!(format_wallet_error(&other_err), other_err.to_string());
