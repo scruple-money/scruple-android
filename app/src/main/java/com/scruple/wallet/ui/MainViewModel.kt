@@ -22,12 +22,16 @@ import com.scruple.wallet.core.params.NetworkParams
 import com.scruple.wallet.core.params.ScrupleConstants
 import com.scruple.wallet.core.tx.Sighash
 import com.scruple.wallet.data.repository.AppContainer
+import com.scruple.wallet.data.repository.EcashRepoState
+import com.scruple.wallet.data.repository.EcashRepository
 import com.scruple.wallet.data.repository.MinerRepository.Companion.toMinerConfig
 import com.scruple.wallet.data.repository.VaultBalanceSnapshot
 import com.scruple.wallet.data.repository.WalletRepoState
 import com.scruple.wallet.data.settings.AppSettings
 import com.scruple.wallet.data.settings.MinerPreferences
 import com.scruple.wallet.data.settings.ThemeMode
+import com.scruple.wallet.ecash.EcashConstants
+import com.scruple.wallet.ecash.EcashMeltSpeed
 import com.scruple.wallet.miner.MinerConfig
 import com.scruple.wallet.miner.MinerTelemetry
 import com.scruple.wallet.miner.MiningMode
@@ -52,9 +56,11 @@ import com.scruple.wallet.ui.coins.AddressFilterUi
 import com.scruple.wallet.ui.coins.AddressItemUi
 import com.scruple.wallet.ui.coins.CoinsActions
 import com.scruple.wallet.ui.coins.CoinsSegment
+import com.scruple.wallet.ui.coins.CoinsSourceFilterUi
 import com.scruple.wallet.ui.coins.CoinsUiState
 import com.scruple.wallet.ui.coins.CosignSignerStatusUi
 import com.scruple.wallet.ui.coins.CosignSpendSheetUi
+import com.scruple.wallet.ui.coins.EcashActivityItemUi
 import com.scruple.wallet.ui.coins.ExportVaultQrUi
 import com.scruple.wallet.ui.coins.MultisigPairingStep
 import com.scruple.wallet.ui.coins.MultisigPairingUiState
@@ -72,6 +78,22 @@ import com.scruple.wallet.ui.coins.VaultRecoverySheetUi
 import com.scruple.wallet.ui.components.ScrupleDeepLink
 import com.scruple.wallet.ui.components.ScrupleDeepLinkParser
 import com.scruple.wallet.ui.components.ScrupleQrParser
+import com.scruple.wallet.ui.components.StatusTone
+import com.scruple.wallet.ui.components.truncateMiddle
+import com.scruple.wallet.ui.ecash.EcashActions
+import com.scruple.wallet.ui.ecash.EcashFedDetailUiState
+import com.scruple.wallet.ui.ecash.EcashFederationItemUi
+import com.scruple.wallet.ui.ecash.EcashJoinFormUiState
+import com.scruple.wallet.ui.ecash.EcashMeltFormUiState
+import com.scruple.wallet.ui.ecash.EcashMeltItemUi
+import com.scruple.wallet.ui.ecash.EcashMintFormUiState
+import com.scruple.wallet.ui.ecash.EcashMintQuoteItemUi
+import com.scruple.wallet.ui.ecash.EcashNoteItemUi
+import com.scruple.wallet.ui.ecash.EcashReceiveFormUiState
+import com.scruple.wallet.ui.ecash.EcashSendFormUiState
+import com.scruple.wallet.ui.ecash.EcashSheetMode
+import com.scruple.wallet.ui.ecash.EcashUiState
+import com.scruple.wallet.ui.ecash.WalletLayerMode
 import com.scruple.wallet.ui.miner.MinerActions
 import com.scruple.wallet.ui.miner.MinerUiState
 import com.scruple.wallet.ui.miner.PoolMinerUiState
@@ -154,6 +176,8 @@ enum class QrScannerTarget {
     MULTISIG_INVITE_OR_VAULT,
     MULTISIG_FINAL_VAULT,
     MULTISIG_COSIGN_SPEND,
+    ECASH_RECEIVE_TOKEN,
+    ECASH_MELT_ADDRESS,
 }
 
 data class QrScannerUiConfig(
@@ -208,6 +232,7 @@ class MainViewModel(
 
     // Local UI interaction state slices merged with repository streams
     private val _walletLocal = MutableStateFlow(WalletLocalState())
+    private val _ecashLocal = MutableStateFlow(EcashLocalState())
     private val _coinsLocal = MutableStateFlow(CoinsLocalState())
     private val _nodeLocal = MutableStateFlow(NodeLocalState())
     private val _poolLocal = MutableStateFlow(PoolLocalState())
@@ -232,6 +257,7 @@ class MainViewModel(
     private var poolStatsPollJob: Job? = null
     private var pendingDeepLink: ScrupleDeepLink? = null
     private var lastSyncedTipHeight: Long = -1L
+    private var lastSyncedMempoolSig: String = ""
     private var lastSyncedWalletName: String? = null
     private var lastAppliedNetwork: Network? = null
 
@@ -260,22 +286,40 @@ class MainViewModel(
         _walletLocal.map { it.activeSheet }.distinctUntilChanged(),
         _coinsLocal.map { it.multisig.pairing.visible && it.multisig.pairing.step == MultisigPairingStep.BACKUP_PHONE_SEED }
             .distinctUntilChanged(),
-    ) { globalEnabled, sheet, showingPairingSeed ->
-        globalEnabled || sheet in SENSITIVE_SHEETS || showingPairingSeed
+        container.walletRepository.state.map { !it.isUnlocked && it.wallets.any { w -> w.encrypted } }
+            .distinctUntilChanged(),
+    ) { globalEnabled, sheet, showingPairingSeed, showingInlineUnlock ->
+        globalEnabled || sheet in SENSITIVE_SHEETS || showingPairingSeed || showingInlineUnlock
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = true,
     )
 
+    private val ecashUiStateFlow: StateFlow<EcashUiState> = combine(
+        container.ecashRepository.state,
+        _ecashLocal,
+    ) { ecashRepo, ecashLocal ->
+        buildEcashUiState(ecashRepo, ecashLocal)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = EcashUiState(),
+    )
+
     val walletUiState: StateFlow<WalletUiState> = combine(
-        container.walletRepository.state,
-        container.nodeManager.state,
-        container.minerRepository.telemetry,
-        _walletLocal,
-        _coinsLocal,
-    ) { repo, node, miner, local, coinsLocal ->
-        buildWalletUiState(repo, node, miner, local, coinsLocal)
+        combine(
+            container.walletRepository.state,
+            container.nodeManager.state,
+            container.minerRepository.telemetry,
+            _walletLocal,
+            _coinsLocal,
+        ) { repo, node, miner, local, coinsLocal ->
+            buildWalletUiState(repo, node, miner, local, coinsLocal)
+        },
+        ecashUiStateFlow,
+    ) { baseWallet, ecashUi ->
+        baseWallet.copy(ecashState = ecashUi)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -287,8 +331,9 @@ class MainViewModel(
         container.nodeManager.state,
         _coinsLocal,
         vaultBalancesCache,
-    ) { repo, node, local, vaultBalances ->
-        buildCoinsUiState(repo, node, local, vaultBalances)
+        ecashUiStateFlow,
+    ) { repo, node, local, vaultBalances, ecashUi ->
+        buildCoinsUiState(repo, node, local, vaultBalances, ecashUi)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -373,17 +418,54 @@ class MainViewModel(
                 }
         }
 
-        // Automatically sync wallet when the node connects or chain tip height advances.
+        // Keep the SIP-0002 eCash companion wallet synchronized with the active unlocked wallet & network.
+        viewModelScope.launch {
+            container.walletRepository.state
+                .map { st ->
+                    EcashSyncTrigger(
+                        isUnlocked = st.isUnlocked,
+                        walletName = st.activeWalletName,
+                        seedFingerprint = st.activeWallet?.mnemonicEntropyHex
+                            ?: st.activeWallet?.masterSeedHex
+                            ?: st.activeWallet?.keys?.firstOrNull()?.addrHashHex,
+                        network = st.activeNetwork,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect { trigger ->
+                    val repoState = container.walletRepository.state.value
+                    val passphrase = container.walletRepository.currentSessionPassphraseOrNull()
+                    val synced = container.ecashRepository.syncWithWalletSession(
+                        walletName = if (trigger.isUnlocked) trigger.walletName else null,
+                        wallet = if (trigger.isUnlocked) repoState.activeWallet else null,
+                        passphrase = if (trigger.isUnlocked) passphrase else null,
+                        network = trigger.network,
+                    )
+                    if (trigger.isUnlocked && synced.getOrNull()?.isReady == true) {
+                        launch {
+                            container.ecashRepository.ensureDefaultMintConnected()
+                        }
+                    }
+                }
+        }
+
+        // Automatically sync wallet when the node connects, chain tip height advances, or live mempool changes.
         viewModelScope.launch {
             combine(
-                container.nodeManager.state.map {
+                container.nodeManager.state.map { node ->
+                    val mempoolSig = node.mempool?.txs
+                        ?.map { tx -> tx.txid.lowercase() }
+                        ?.sorted()
+                        ?.joinToString(",")
+                        ?: "len:${node.chainInfo?.mempoolLen ?: 0}"
                     NodeSyncSignal(
-                        isConnected = it.isConnected,
-                        height = it.height,
-                        activeProfileId = it.activeProfile?.id,
-                        effectiveNetwork = it.chainInfo?.network
+                        isConnected = node.isConnected,
+                        height = node.height,
+                        activeProfileId = node.activeProfile?.id,
+                        effectiveNetwork = node.chainInfo?.network
                             ?.takeIf { n -> n.isNotBlank() }
-                            ?: it.activeProfile?.network?.rpcName,
+                            ?: node.activeProfile?.network?.rpcName,
+                        mempoolTxSignature = mempoolSig,
                     )
                 }.distinctUntilChanged(),
                 container.walletRepository.state.map { it.isUnlocked to it.activeWalletName }
@@ -404,9 +486,12 @@ class MainViewModel(
                         }
                     }
                     if (signal.isConnected &&
-                        (signal.height != lastSyncedTipHeight || walletName != lastSyncedWalletName)
+                        (signal.height != lastSyncedTipHeight ||
+                            signal.mempoolTxSignature != lastSyncedMempoolSig ||
+                            walletName != lastSyncedWalletName)
                     ) {
                         lastSyncedTipHeight = signal.height
+                        lastSyncedMempoolSig = signal.mempoolTxSignature
                         lastSyncedWalletName = walletName
                         withContext(ioDispatcher) {
                             container.walletRepository.syncWallet()
@@ -421,6 +506,7 @@ class MainViewModel(
                 } else {
                     _fallbackPayout.value = null
                     lastSyncedWalletName = null
+                    lastSyncedMempoolSig = ""
                 }
             }
         }
@@ -481,6 +567,9 @@ class MainViewModel(
 
     fun selectDestination(destination: ScrupleDestination) {
         _selectedDestination.value = destination
+        if (destination == ScrupleDestination.WALLET) {
+            walletActions.onSelectLayerMode(WalletLayerMode.ECASH)
+        }
     }
 
     /**
@@ -630,15 +719,49 @@ class MainViewModel(
         setQrScannerConfig(null)
         val trimmed = raw.trim()
 
+        // Universal routing for `scashA...` eCash bearer tokens
+        if (currentTarget == QrScannerTarget.ECASH_RECEIVE_TOKEN ||
+            EcashRepository.looksLikeEcashToken(trimmed)
+        ) {
+            _selectedDestination.value = ScrupleDestination.WALLET
+            _walletLocal.update {
+                it.copy(
+                    layerMode = WalletLayerMode.ECASH,
+                    activeSheet = WalletSheetMode.NONE,
+                )
+            }
+            _ecashLocal.update {
+                it.copy(
+                    activeSheet = EcashSheetMode.RECEIVE,
+                    receiveForm = EcashReceiveFormUiState(),
+                )
+            }
+            ecashActions.onReceiveTokenChanged(trimmed)
+            postToast("Scanned eCash token — review & swap on receipt")
+            return
+        }
+
+        if (currentTarget == QrScannerTarget.ECASH_MELT_ADDRESS) {
+            val parsed = ScrupleQrParser.parse(trimmed)
+            if (parsed.address.isBlank()) {
+                postToast("QR code did not contain a Scruple L1 address")
+                return
+            }
+            ecashActions.onMeltAddressChanged(parsed.address)
+            parsed.amount?.takeIf { it.isNotBlank() }?.let { ecashActions.onMeltAmountChanged(it) }
+            postToast("Scanned L1 destination address")
+            return
+        }
+
         // Universal routing: any `xslms1:p:...` cosign QR (or scan started from "Scan Spend QR")
-        // opens the plain-English Approve Vault Spend sheet immediately!
+        // opens the plain-English Approve Vault Spend sheet immediately on Wallet -> Vaults!
         if (currentTarget == QrScannerTarget.MULTISIG_COSIGN_SPEND ||
             trimmed.startsWith("${MultisigPairingCodec.SCHEME}:p:", ignoreCase = true)
         ) {
-            _selectedDestination.value = ScrupleDestination.COINS
+            _selectedDestination.value = ScrupleDestination.WALLET
+            _walletLocal.update { it.copy(layerMode = WalletLayerMode.VAULTS, activeSheet = WalletSheetMode.NONE) }
             _coinsLocal.update {
                 it.copy(
-                    activeSegment = CoinsSegment.MULTISIG,
                     multisig = it.multisig.copy(
                         pairing = it.multisig.pairing.copy(visible = false),
                     ),
@@ -653,10 +776,10 @@ class MainViewModel(
             MultisigPairingCodec.isPairingPayload(trimmed)
         ) {
             if (currentTarget == QrScannerTarget.SEND_ADDRESS) {
-                _selectedDestination.value = ScrupleDestination.COINS
+                _selectedDestination.value = ScrupleDestination.WALLET
+                _walletLocal.update { it.copy(layerMode = WalletLayerMode.VAULTS, activeSheet = WalletSheetMode.NONE) }
                 _coinsLocal.update {
                     it.copy(
-                        activeSegment = CoinsSegment.MULTISIG,
                         multisig = it.multisig.copy(
                             pairing = it.multisig.pairing.copy(visible = true, errorMessage = null),
                         ),
@@ -692,6 +815,40 @@ class MainViewModel(
     val walletActions: WalletActions = object : WalletActions {
         override fun onToggleUnit() {
             _walletLocal.update { it.copy(showGrainsUnit = !it.showGrainsUnit) }
+        }
+
+        override fun onSelectLayerMode(mode: WalletLayerMode) {
+            _walletLocal.update { it.copy(layerMode = mode, bannerMessage = null) }
+            when (mode) {
+                WalletLayerMode.ECASH -> {
+                    val repo = container.walletRepository.state.value
+                    if (repo.isUnlocked) {
+                        viewModelScope.launch {
+                            if (!container.ecashRepository.state.value.isReady) {
+                                container.ecashRepository.syncWithWalletSession(
+                                    walletName = repo.activeWalletName,
+                                    wallet = repo.activeWallet,
+                                    passphrase = container.walletRepository.currentSessionPassphraseOrNull(),
+                                    network = repo.activeNetwork,
+                                )
+                            }
+                            container.ecashRepository.ensureDefaultMintConnected()
+                        }
+                    }
+                }
+                WalletLayerMode.ON_CHAIN -> {
+                    if (container.walletRepository.state.value.isUnlocked &&
+                        container.nodeManager.state.value.isConnected
+                    ) {
+                        viewModelScope.launch(ioDispatcher) {
+                            container.walletRepository.syncWallet()
+                        }
+                    }
+                }
+                WalletLayerMode.VAULTS -> {
+                    refreshAllMultisigVaultBalances()
+                }
+            }
         }
 
         override fun onSelectNetwork(networkLabel: String) {
@@ -775,14 +932,14 @@ class MainViewModel(
         }
 
         override fun onNavigateToMultisigVaults() {
-            _coinsLocal.update { it.copy(activeSegment = CoinsSegment.MULTISIG) }
-            _selectedDestination.value = ScrupleDestination.COINS
+            _selectedDestination.value = ScrupleDestination.WALLET
+            _walletLocal.update { it.copy(layerMode = WalletLayerMode.VAULTS, activeSheet = WalletSheetMode.NONE) }
             refreshAllMultisigVaultBalances()
         }
 
         override fun onOpenMultisigPairing() {
-            _coinsLocal.update { it.copy(activeSegment = CoinsSegment.MULTISIG) }
-            _selectedDestination.value = ScrupleDestination.COINS
+            _selectedDestination.value = ScrupleDestination.WALLET
+            _walletLocal.update { it.copy(layerMode = WalletLayerMode.VAULTS, activeSheet = WalletSheetMode.NONE) }
             coinsActions.onOpenMultisigPairing()
         }
 
@@ -1372,8 +1529,11 @@ class MainViewModel(
 
         override fun onUnlockWalletSubmit() {
             val ob = _walletLocal.value.onboarding
+            val repoState = container.walletRepository.state.value
             val targetName = ob.unlockTarget?.name
-                ?: container.walletRepository.state.value.activeWalletName
+                ?: repoState.activeWalletName
+                ?: repoState.wallets.singleOrNull()?.name
+                ?: repoState.wallets.firstOrNull()?.name
                 ?: return
             _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
             viewModelScope.launch {
@@ -1425,11 +1585,22 @@ class MainViewModel(
             }
             _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
             viewModelScope.launch {
+                val prevName = container.walletRepository.state.value.activeWalletName
+                val prevWallet = container.walletRepository.state.value.activeWallet
+                val prevPass = container.walletRepository.currentSessionPassphraseOrNull()
                 val res = withContext(defaultDispatcher) {
                     container.walletRepository.encryptOrChangePassphrase(newPassphrase = ob.passphrase)
                 }
                 res.fold(
                     onSuccess = {
+                        if (prevName != null && prevWallet != null) {
+                            container.ecashRepository.rekeyPassphrase(
+                                walletName = prevName,
+                                wallet = prevWallet,
+                                oldPassphrase = prevPass,
+                                newPassphrase = ob.passphrase,
+                            )
+                        }
                         _walletLocal.update {
                             it.copy(
                                 activeSheet = WalletSheetMode.NONE,
@@ -1486,6 +1657,883 @@ class MainViewModel(
     }
 
     // -----------------------------------------------------------------------
+    // EcashActions Implementation (SIP-0002 Post-Quantum Federated eCash)
+    // -----------------------------------------------------------------------
+
+    val ecashActions: EcashActions = object : EcashActions {
+        override fun onOpenSheet(mode: EcashSheetMode) {
+            val activeFed = container.ecashRepository.state.value.activeFederation
+            _ecashLocal.update { cur ->
+                when (mode) {
+                    EcashSheetMode.JOIN_FEDERATION -> {
+                        val repoState = container.ecashRepository.state.value
+                        val defaultMintUrl = EcashRepository.defaultMintUrlFor(repoState.network)
+                        val alreadyHasDefault = defaultMintUrl != null && repoState.snapshot.federations.any { fed ->
+                            fed.guardianUrls.any { url ->
+                                url.contains(EcashConstants.DEFAULT_MAINNET_MINT_HOST, ignoreCase = true)
+                            }
+                        }
+                        cur.copy(
+                            activeSheet = mode,
+                            joinForm = EcashJoinFormUiState(
+                                urlsInput = if (defaultMintUrl != null && !alreadyHasDefault) defaultMintUrl else "",
+                            ),
+                            bannerMessage = null,
+                        )
+                    }
+                    EcashSheetMode.SEND -> cur.copy(
+                        activeSheet = mode,
+                        sendForm = EcashSendFormUiState(selectedFedId = activeFed?.federationId),
+                        bannerMessage = null,
+                    )
+                    EcashSheetMode.RECEIVE -> cur.copy(
+                        activeSheet = mode,
+                        receiveForm = EcashReceiveFormUiState(),
+                        bannerMessage = null,
+                    )
+                    EcashSheetMode.MINT -> cur.copy(
+                        activeSheet = mode,
+                        mintForm = EcashMintFormUiState(selectedFedId = activeFed?.federationId),
+                        bannerMessage = null,
+                    )
+                    EcashSheetMode.MELT -> cur.copy(
+                        activeSheet = mode,
+                        meltForm = EcashMeltFormUiState(selectedFedId = activeFed?.federationId),
+                        bannerMessage = null,
+                    )
+                    EcashSheetMode.FEDERATION_DETAIL -> {
+                        val capXsl = activeFed?.softBalanceCapGrains?.let {
+                            ScrupleConstants.formatXsl(it, trimTrailingZeros = true)
+                        }.orEmpty()
+                        cur.copy(
+                            activeSheet = mode,
+                            fedDetail = EcashFedDetailUiState(
+                                federationId = activeFed?.federationId,
+                                softCapXslInput = capXsl,
+                            ),
+                        )
+                    }
+                    EcashSheetMode.NONE -> cur.copy(activeSheet = EcashSheetMode.NONE)
+                }
+            }
+        }
+
+        override fun onDismissSheet() {
+            _ecashLocal.update { it.copy(activeSheet = EcashSheetMode.NONE) }
+        }
+
+        override fun onSelectFederation(fedId: String) {
+            container.ecashRepository.selectFederation(fedId)
+        }
+
+        override fun onOpenFederationDetail(fedId: String) {
+            container.ecashRepository.selectFederation(fedId)
+            val fed = container.ecashRepository.state.value.snapshot.federations
+                .firstOrNull { it.federationId == fedId }
+            val capXsl = fed?.softBalanceCapGrains?.let {
+                ScrupleConstants.formatXsl(it, trimTrailingZeros = true)
+            }.orEmpty()
+            _ecashLocal.update {
+                it.copy(
+                    activeSheet = EcashSheetMode.FEDERATION_DETAIL,
+                    fedDetail = EcashFedDetailUiState(
+                        federationId = fedId,
+                        softCapXslInput = capXsl,
+                    ),
+                )
+            }
+        }
+
+        override fun onSyncAll() {
+            viewModelScope.launch {
+                container.ecashRepository.syncAllFederations().fold(
+                    onSuccess = {
+                        _ecashLocal.update {
+                            it.copy(
+                                bannerMessage = "eCash balance refreshed",
+                                bannerIsError = false,
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                bannerMessage = err.message ?: "Couldn't refresh eCash balance",
+                                bannerIsError = true,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onSyncFederation(fedId: String) {
+            _ecashLocal.update {
+                it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null))
+            }
+            viewModelScope.launch {
+                container.ecashRepository.syncFederation(fedId).fold(
+                    onSuccess = {
+                        val msg = "Mint refreshed"
+                        _ecashLocal.update {
+                            it.copy(
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                                fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg, errorMessage = null),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Couldn't refresh mint"
+                        _ecashLocal.update {
+                            it.copy(
+                                bannerMessage = msg,
+                                bannerIsError = true,
+                                fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = msg),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onConnectDefaultMint() {
+            viewModelScope.launch {
+                container.ecashRepository.connectDefaultMint().fold(
+                    onSuccess = {
+                        val msg = "Connected to ${EcashConstants.DEFAULT_MAINNET_MINT_HOST}"
+                        _ecashLocal.update {
+                            it.copy(
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Couldn't connect to ${EcashConstants.DEFAULT_MAINNET_MINT_HOST}"
+                        _ecashLocal.update {
+                            it.copy(
+                                bannerMessage = msg,
+                                bannerIsError = true,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        // --- Join Federation ---
+        override fun onJoinUrlsChanged(value: String) {
+            _ecashLocal.update { it.copy(joinForm = it.joinForm.copy(urlsInput = value, errorMessage = null)) }
+        }
+
+        override fun onJoinSoftCapChanged(value: String) {
+            _ecashLocal.update { it.copy(joinForm = it.joinForm.copy(softCapXslInput = value, errorMessage = null)) }
+        }
+
+        override fun onJoinRestoreToggled(enabled: Boolean) {
+            _ecashLocal.update { it.copy(joinForm = it.joinForm.copy(restoreFromSeed = enabled, errorMessage = null)) }
+        }
+
+        override fun onJoinGapLimitChanged(value: String) {
+            _ecashLocal.update { it.copy(joinForm = it.joinForm.copy(gapLimitInput = value, errorMessage = null)) }
+        }
+
+        override fun onJoinFederationSubmit() {
+            val form = _ecashLocal.value.joinForm
+            val urls = form.urlsInput
+                .split(',', '\n', '\r', ' ')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (urls.isEmpty()) {
+                _ecashLocal.update {
+                    it.copy(joinForm = it.joinForm.copy(errorMessage = "Enter at least one guardian URL"))
+                }
+                return
+            }
+            val capGrains = if (form.softCapXslInput.isBlank()) {
+                null
+            } else {
+                val parsed = runCatching { ScrupleConstants.parseXslToGrains(form.softCapXslInput.trim()) }.getOrNull()
+                if (parsed == null || parsed < EcashConstants.DUST_FLOOR_GRAINS) {
+                    _ecashLocal.update {
+                        it.copy(joinForm = it.joinForm.copy(errorMessage = "Enter a valid soft cap in XSL (>= 0.00005)"))
+                    }
+                    return
+                }
+                parsed
+            }
+            val gapLimit = form.gapLimitInput.trim().toIntOrNull()?.coerceIn(1, 5_000)
+                ?: EcashConstants.DEFAULT_RESTORE_GAP_LIMIT
+
+            _ecashLocal.update { it.copy(joinForm = it.joinForm.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.joinFederation(urls, capGrains).fold(
+                    onSuccess = { joined ->
+                        if (form.restoreFromSeed) {
+                            container.ecashRepository.restoreFederation(joined.federationId, gapLimit).fold(
+                                onSuccess = { restored ->
+                                    val msg = "Joined & restored ${restored.unspentNotesRestored} note(s) (℈${ScrupleConstants.formatXsl(restored.restoredBalanceGrains, true)} XSL)"
+                                    _ecashLocal.update {
+                                        it.copy(
+                                            activeSheet = EcashSheetMode.NONE,
+                                            joinForm = EcashJoinFormUiState(),
+                                            bannerMessage = msg,
+                                            bannerIsError = false,
+                                        )
+                                    }
+                                    postToast(msg)
+                                },
+                                onFailure = { err ->
+                                    _ecashLocal.update {
+                                        it.copy(
+                                            joinForm = it.joinForm.copy(
+                                                isWorking = false,
+                                                errorMessage = "Joined federation, but seed restore failed: ${err.message}",
+                                            ),
+                                        )
+                                    }
+                                },
+                            )
+                        } else {
+                            val msg = "Verified & joined federation ${joined.federationId.take(12)}…"
+                            _ecashLocal.update {
+                                it.copy(
+                                    activeSheet = EcashSheetMode.NONE,
+                                    joinForm = EcashJoinFormUiState(),
+                                    bannerMessage = msg,
+                                    bannerIsError = false,
+                                )
+                            }
+                            postToast(msg)
+                        }
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                joinForm = it.joinForm.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Failed to join federation",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        // --- Send eCash ---
+        override fun onSendFedSelected(fedId: String) {
+            container.ecashRepository.selectFederation(fedId)
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(selectedFedId = fedId, errorMessage = null)) }
+        }
+
+        override fun onSendAmountChanged(value: String) {
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(amountInput = value, errorMessage = null)) }
+        }
+
+        override fun onSendMemoChanged(value: String) {
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(memoInput = value, errorMessage = null)) }
+        }
+
+        override fun onSendSubmit() {
+            val form = _ecashLocal.value.sendForm
+            val fedId = form.selectedFedId ?: container.ecashRepository.state.value.activeFederation?.federationId
+            if (fedId.isNullOrBlank()) {
+                _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(errorMessage = "Select a federation first")) }
+                return
+            }
+            val amountGrains = runCatching { ScrupleConstants.parseXslToGrains(form.amountInput.trim()) }.getOrNull()
+            if (amountGrains == null || amountGrains <= 0L) {
+                _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(errorMessage = "Enter a valid positive XSL amount")) }
+                return
+            }
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(isProving = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.send(fedId, amountGrains, form.memoInput).fold(
+                    onSuccess = { res ->
+                        _ecashLocal.update {
+                            it.copy(
+                                sendForm = it.sendForm.copy(
+                                    isProving = false,
+                                    generatedToken = res.token,
+                                    generatedAmountGrains = res.amountGrains,
+                                    generatedFeeGrains = res.feeGrains,
+                                    generatedChangeGrains = res.changeGrains,
+                                    errorMessage = null,
+                                ),
+                                bannerMessage = "Created payment for ℈${ScrupleConstants.formatXsl(res.amountGrains, true)} XSL",
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast("eCash payment ready to share")
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                sendForm = it.sendForm.copy(
+                                    isProving = false,
+                                    errorMessage = err.message ?: "Failed to create eCash token",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onSendCopyToken(token: String) {
+            _clipboardEvents.tryEmit(ClipboardEvent("Scruple eCash Payment", token, sensitive = true))
+            postToast("Copied eCash payment code")
+        }
+
+        override fun onSendShareToken(token: String) {
+            _shareEvents.tryEmit(
+                ShareTextEvent(
+                    subject = "Scruple eCash Payment",
+                    text = token,
+                    chooserTitle = "Share eCash Payment",
+                ),
+            )
+        }
+
+        override fun onSendReset() {
+            val activeFed = container.ecashRepository.state.value.activeFederation
+            _ecashLocal.update {
+                it.copy(sendForm = EcashSendFormUiState(selectedFedId = activeFed?.federationId))
+            }
+        }
+
+        // --- Receive eCash (Mandatory Swap-on-Receipt) ---
+        override fun onReceiveTokenChanged(value: String) {
+            val trimmed = value.trim()
+            if (trimmed.isEmpty()) {
+                _ecashLocal.update {
+                    it.copy(receiveForm = EcashReceiveFormUiState())
+                }
+                return
+            }
+            val previewRes = container.ecashRepository.decodeTokenPreview(trimmed)
+            _ecashLocal.update { cur ->
+                cur.copy(
+                    receiveForm = cur.receiveForm.copy(
+                        tokenInput = value,
+                        preview = previewRes.getOrNull(),
+                        previewError = previewRes.exceptionOrNull()?.message,
+                        errorMessage = null,
+                    ),
+                )
+            }
+        }
+
+        override fun onReceiveScanQr() {
+            setQrScannerConfig(
+                QrScannerUiConfig(
+                    target = QrScannerTarget.ECASH_RECEIVE_TOKEN,
+                    caption = "Scan eCash payment QR",
+                    rationale = "Grant camera access to scan an eCash payment QR code.",
+                ),
+            )
+        }
+
+        override fun onReceiveClaimSubmit() {
+            val raw = _ecashLocal.value.receiveForm.tokenInput.trim()
+            if (raw.isEmpty()) return
+            _ecashLocal.update { it.copy(receiveForm = it.receiveForm.copy(isSwapping = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.receive(raw).fold(
+                    onSuccess = { res ->
+                        val msg = "Added ℈${ScrupleConstants.formatXsl(res.amountGrains, true)} XSL to your eCash balance"
+                        _ecashLocal.update {
+                            it.copy(
+                                activeSheet = EcashSheetMode.NONE,
+                                receiveForm = EcashReceiveFormUiState(),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                receiveForm = it.receiveForm.copy(
+                                    isSwapping = false,
+                                    errorMessage = err.message ?: "Couldn't claim eCash payment",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        // --- Mint (L1 -> eCash) ---
+        override fun onMintFedSelected(fedId: String) {
+            container.ecashRepository.selectFederation(fedId)
+            _ecashLocal.update { it.copy(mintForm = it.mintForm.copy(selectedFedId = fedId, errorMessage = null)) }
+        }
+
+        override fun onMintAmountChanged(value: String) {
+            _ecashLocal.update { it.copy(mintForm = it.mintForm.copy(amountInput = value, errorMessage = null)) }
+        }
+
+        override fun onMintCreateQuote() {
+            val form = _ecashLocal.value.mintForm
+            val fedId = form.selectedFedId ?: container.ecashRepository.state.value.activeFederation?.federationId
+            if (fedId.isNullOrBlank()) {
+                _ecashLocal.update { it.copy(mintForm = it.mintForm.copy(errorMessage = "Select a federation first")) }
+                return
+            }
+            val amountGrains = runCatching { ScrupleConstants.parseXslToGrains(form.amountInput.trim()) }.getOrNull()
+            if (amountGrains == null || amountGrains < EcashConstants.DUST_FLOOR_GRAINS) {
+                _ecashLocal.update {
+                    it.copy(mintForm = it.mintForm.copy(errorMessage = "Minimum deposit is 0.00005 XSL (5,000 grains)"))
+                }
+                return
+            }
+            _ecashLocal.update { it.copy(mintForm = it.mintForm.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.requestMintQuote(fedId, amountGrains).fold(
+                    onSuccess = { res ->
+                        val fedName = container.ecashRepository.state.value.snapshot.federations
+                            .firstOrNull { it.federationId == fedId }?.displayName ?: fedId.take(12)
+                        _ecashLocal.update {
+                            it.copy(
+                                mintForm = it.mintForm.copy(
+                                    isWorking = false,
+                                    activeQuote = EcashMintQuoteItemUi(
+                                        fedId = res.quote.fedId,
+                                        fedDisplayName = fedName,
+                                        quoteId = res.quote.quoteId,
+                                        address = res.quote.address,
+                                        amountGrains = res.quote.amountGrains,
+                                        creditedGrains = res.quote.creditedGrains,
+                                        confirmations = res.quote.confirmations,
+                                        requiredConfirmations = res.quote.requiredConfirmations,
+                                        state = res.quote.state,
+                                        l1Txid = res.quote.l1Txid,
+                                    ),
+                                    errorMessage = null,
+                                ),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                mintForm = it.mintForm.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Failed to create mint quote",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onMintOpenQuote(quote: EcashMintQuoteItemUi) {
+            _ecashLocal.update {
+                it.copy(
+                    activeSheet = EcashSheetMode.MINT,
+                    mintForm = EcashMintFormUiState(
+                        selectedFedId = quote.fedId,
+                        activeQuote = quote,
+                    ),
+                )
+            }
+        }
+
+        override fun onMintPollQuote(fedId: String, quoteId: String) {
+            _ecashLocal.update { it.copy(mintForm = it.mintForm.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.pollMintQuote(fedId, quoteId).fold(
+                    onSuccess = { res ->
+                        val fedName = container.ecashRepository.state.value.snapshot.federations
+                            .firstOrNull { it.federationId == fedId }?.displayName ?: fedId.take(12)
+                        val updatedQuote = EcashMintQuoteItemUi(
+                            fedId = res.quote.fedId,
+                            fedDisplayName = fedName,
+                            quoteId = res.quote.quoteId,
+                            address = res.quote.address,
+                            amountGrains = res.quote.amountGrains,
+                            creditedGrains = res.quote.creditedGrains,
+                            confirmations = res.quote.confirmations,
+                            requiredConfirmations = res.quote.requiredConfirmations,
+                            state = res.quote.state,
+                            l1Txid = res.quote.l1Txid,
+                        )
+                        _ecashLocal.update { cur ->
+                            cur.copy(
+                                mintForm = cur.mintForm.copy(
+                                    isWorking = false,
+                                    activeQuote = if (cur.mintForm.activeQuote?.quoteId == quoteId) updatedQuote else cur.mintForm.activeQuote,
+                                ),
+                                bannerMessage = "Deposit: ${updatedQuote.displayStatus} (${res.quote.confirmations}/${res.quote.requiredConfirmations})",
+                                bannerIsError = false,
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                mintForm = it.mintForm.copy(isWorking = false, errorMessage = err.message),
+                                bannerMessage = err.message ?: "Failed to poll mint quote",
+                                bannerIsError = true,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onMintClaimQuote(fedId: String, quoteId: String) {
+            _ecashLocal.update { it.copy(mintForm = it.mintForm.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.claimMint(fedId, quoteId).fold(
+                    onSuccess = { res ->
+                        val msg = "Added ℈${ScrupleConstants.formatXsl(res.amountGrains, true)} XSL to your eCash balance"
+                        _ecashLocal.update {
+                            it.copy(
+                                activeSheet = EcashSheetMode.NONE,
+                                mintForm = EcashMintFormUiState(),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                mintForm = it.mintForm.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Claim failed",
+                                ),
+                                bannerMessage = err.message ?: "Claim failed",
+                                bannerIsError = true,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onMintPayFromOnChain(address: String, amountGrains: Long) {
+            val formattedXsl = ScrupleConstants.formatXsl(amountGrains, trimTrailingZeros = true)
+            _ecashLocal.update { it.copy(activeSheet = EcashSheetMode.NONE) }
+            _walletLocal.update {
+                it.copy(
+                    layerMode = WalletLayerMode.ON_CHAIN,
+                    sendRecipient = address,
+                    sendAmount = formattedXsl,
+                    sendMax = false,
+                )
+            }
+            openSendSheet(prefillRecipient = address, enableCoinControl = false)
+            postToast("Review & broadcast L1 deposit — then switch back to eCash to claim")
+        }
+
+        // --- Melt (eCash -> L1) ---
+        override fun onMeltFedSelected(fedId: String) {
+            container.ecashRepository.selectFederation(fedId)
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(selectedFedId = fedId, errorMessage = null)) }
+        }
+
+        override fun onMeltAddressChanged(value: String) {
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(addressInput = value, errorMessage = null)) }
+        }
+
+        override fun onMeltUseOwnAddress() {
+            val repo = container.walletRepository.state.value
+            val nextAddr = repo.addresses.firstOrNull { !it.isChange && !it.isUsed }?.bech32mAddress
+                ?: repo.addresses.lastOrNull { !it.isChange }?.bech32mAddress
+                ?: repo.addresses.firstOrNull()?.bech32mAddress
+            if (nextAddr.isNullOrBlank()) {
+                postToast("No on-chain receive address available yet")
+                return
+            }
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(addressInput = nextAddr, errorMessage = null)) }
+        }
+
+        override fun onMeltScanQr() {
+            setQrScannerConfig(
+                QrScannerUiConfig(
+                    target = QrScannerTarget.ECASH_MELT_ADDRESS,
+                    caption = "Scan Scruple L1 withdrawal address",
+                    rationale = "Grant camera access to scan a Scruple L1 Bech32m address.",
+                ),
+            )
+        }
+
+        override fun onMeltAmountChanged(value: String) {
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(amountInput = value, errorMessage = null)) }
+        }
+
+        override fun onMeltSpeedChanged(speed: EcashMeltSpeed) {
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(speed = speed, errorMessage = null)) }
+        }
+
+        override fun onMeltUseRefundNoteToggled(useRefundNote: Boolean) {
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(useRefundNote = useRefundNote, errorMessage = null)) }
+        }
+
+        override fun onMeltSubmit() {
+            val form = _ecashLocal.value.meltForm
+            val fedId = form.selectedFedId ?: container.ecashRepository.state.value.activeFederation?.federationId
+            if (fedId.isNullOrBlank()) {
+                _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(errorMessage = "Select a federation first")) }
+                return
+            }
+            val amountGrains = runCatching { ScrupleConstants.parseXslToGrains(form.amountInput.trim()) }.getOrNull()
+            if (amountGrains == null || amountGrains < EcashConstants.DUST_FLOOR_GRAINS) {
+                _ecashLocal.update {
+                    it.copy(meltForm = it.meltForm.copy(errorMessage = "Minimum melt is 0.00005 XSL (5,000 grains)"))
+                }
+                return
+            }
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(isProving = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.melt(
+                    fedIdHex = fedId,
+                    address = form.addressInput,
+                    amountGrains = amountGrains,
+                    speed = form.speed,
+                    useRefundNote = form.useRefundNote,
+                ).fold(
+                    onSuccess = { res ->
+                        val fedName = container.ecashRepository.state.value.snapshot.federations
+                            .firstOrNull { it.federationId == fedId }?.displayName ?: fedId.take(12)
+                        val item = EcashMeltItemUi(
+                            fedId = fedId,
+                            fedDisplayName = fedName,
+                            quoteId = res.quoteId,
+                            requestId = res.requestId,
+                            targetAddress = res.address,
+                            amountGrains = res.amountGrains,
+                            feeReserveGrains = res.feeReserveGrains,
+                            pendingChangeGrains = res.changeGrains,
+                            state = res.state,
+                            l1Txid = res.l1Txid,
+                        )
+                        _ecashLocal.update {
+                            it.copy(
+                                meltForm = it.meltForm.copy(isProving = false, activeMelt = item, errorMessage = null),
+                                bannerMessage = "Withdrawal started (${item.displayStatus})",
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast("Withdrawal started (${item.displayStatus})")
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                meltForm = it.meltForm.copy(
+                                    isProving = false,
+                                    errorMessage = err.message ?: "Withdrawal failed",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onMeltPollStatus(fedId: String, quoteId: String) {
+            _ecashLocal.update { it.copy(meltForm = it.meltForm.copy(isProving = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.pollMelt(fedId, quoteId).fold(
+                    onSuccess = { res ->
+                        val fedName = container.ecashRepository.state.value.snapshot.federations
+                            .firstOrNull { it.federationId == fedId }?.displayName ?: fedId.take(12)
+                        val statusUi = EcashMeltItemUi(
+                            fedId = fedId,
+                            fedDisplayName = fedName,
+                            quoteId = quoteId,
+                            requestId = "",
+                            targetAddress = res.address,
+                            amountGrains = res.amountGrains,
+                            feeReserveGrains = res.feeReserveGrains,
+                            state = res.state,
+                            l1Txid = res.l1Txid,
+                        )
+                        _ecashLocal.update { cur ->
+                            val updatedActive = cur.meltForm.activeMelt
+                                ?.takeIf { it.quoteId == quoteId }
+                                ?.copy(state = res.state, l1Txid = res.l1Txid, fedDisplayName = fedName)
+                            cur.copy(
+                                meltForm = cur.meltForm.copy(isProving = false, activeMelt = updatedActive),
+                                bannerMessage = "Withdrawal: ${statusUi.displayStatus}",
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast("Withdrawal: ${statusUi.displayStatus}")
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                meltForm = it.meltForm.copy(isProving = false, errorMessage = err.message),
+                                bannerMessage = err.message ?: "Couldn't check withdrawal status",
+                                bannerIsError = true,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        // --- Federation Detail ---
+        override fun onFedDetailSoftCapChanged(value: String) {
+            _ecashLocal.update {
+                it.copy(fedDetail = it.fedDetail.copy(softCapXslInput = value, errorMessage = null, statusMessage = null))
+            }
+        }
+
+        override fun onFedDetailSaveSoftCap() {
+            val detail = _ecashLocal.value.fedDetail
+            val fedId = detail.federationId ?: return
+            val capGrains = runCatching { ScrupleConstants.parseXslToGrains(detail.softCapXslInput.trim()) }.getOrNull()
+            if (capGrains == null || capGrains < EcashConstants.DUST_FLOOR_GRAINS) {
+                _ecashLocal.update {
+                    it.copy(fedDetail = it.fedDetail.copy(errorMessage = "Enter a valid soft cap (>= 0.00005 XSL)"))
+                }
+                return
+            }
+            _ecashLocal.update { it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.setSoftBalanceCap(fedId, capGrains).fold(
+                    onSuccess = {
+                        val msg = "Soft balance cap updated to ℈${ScrupleConstants.formatXsl(capGrains, true)} XSL"
+                        _ecashLocal.update {
+                            it.copy(fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg))
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = err.message))
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onFedDetailGapLimitChanged(value: String) {
+            _ecashLocal.update {
+                it.copy(fedDetail = it.fedDetail.copy(gapLimitInput = value, errorMessage = null, statusMessage = null))
+            }
+        }
+
+        override fun onFedDetailRestoreFromSeed() {
+            val detail = _ecashLocal.value.fedDetail
+            val fedId = detail.federationId ?: return
+            val gap = detail.gapLimitInput.trim().toIntOrNull()?.coerceIn(1, 5_000)
+                ?: EcashConstants.DEFAULT_RESTORE_GAP_LIMIT
+            _ecashLocal.update { it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.restoreFederation(fedId, gap).fold(
+                    onSuccess = { res ->
+                        val msg = "Restored ${res.unspentNotesRestored} unspent note(s) (℈${ScrupleConstants.formatXsl(res.restoredBalanceGrains, true)} XSL)"
+                        _ecashLocal.update {
+                            it.copy(
+                                fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = err.message))
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onFedDetailMigrateRetiredNotes() {
+            val fedId = _ecashLocal.value.fedDetail.federationId ?: return
+            _ecashLocal.update { it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.migrateRetiredNotes(fedId).fold(
+                    onSuccess = { res ->
+                        val msg = "Migrated ${res.migratedCount} note(s) to the active Merkle tree"
+                        _ecashLocal.update {
+                            it.copy(
+                                fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = err.message))
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onRequestRemoveFederation(fedId: String) {
+            _ecashLocal.update { it.copy(removeFederationTargetId = fedId) }
+        }
+
+        override fun onDismissRemoveFederation() {
+            _ecashLocal.update { it.copy(removeFederationTargetId = null) }
+        }
+
+        override fun onConfirmRemoveFederation() {
+            val fedId = _ecashLocal.value.removeFederationTargetId ?: return
+            val mintName = container.ecashRepository.state.value.snapshot.federations
+                .firstOrNull { it.federationId == fedId }?.displayName ?: fedId.take(12)
+            _ecashLocal.update {
+                it.copy(
+                    removeFederationTargetId = null,
+                    fedDetail = if (it.fedDetail.federationId == fedId) {
+                        it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null)
+                    } else {
+                        it.fedDetail
+                    },
+                )
+            }
+            viewModelScope.launch {
+                container.ecashRepository.removeFederation(fedId).fold(
+                    onSuccess = {
+                        val msg = "Removed '$mintName'"
+                        _ecashLocal.update { cur ->
+                            val shouldCloseSheet = cur.activeSheet == EcashSheetMode.FEDERATION_DETAIL &&
+                                cur.fedDetail.federationId == fedId
+                            cur.copy(
+                                activeSheet = if (shouldCloseSheet) EcashSheetMode.NONE else cur.activeSheet,
+                                fedDetail = if (shouldCloseSheet) EcashFedDetailUiState() else cur.fedDetail,
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Couldn't remove mint"
+                        _ecashLocal.update { cur ->
+                            cur.copy(
+                                fedDetail = cur.fedDetail.copy(isWorking = false, errorMessage = msg),
+                                bannerMessage = msg,
+                                bannerIsError = true,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // CoinsActions Implementation
     // -----------------------------------------------------------------------
 
@@ -1503,6 +2551,10 @@ class MainViewModel(
 
         override fun onActivityFilterSelected(filter: ActivityFilterUi) {
             _coinsLocal.update { it.copy(activityFilter = filter) }
+        }
+
+        override fun onCoinsSourceFilterSelected(filter: CoinsSourceFilterUi) {
+            _coinsLocal.update { it.copy(coinsSourceFilter = filter) }
         }
 
         override fun onOpenTxDetail(txidHex: String) {
@@ -4319,8 +5371,19 @@ class MainViewModel(
             networkLabel = repo.activeNetwork.name,
         )
 
+        val lockedTarget = if (!repo.isUnlocked) {
+            wallets.firstOrNull { it.name == repo.activeWalletName }
+                ?: wallets.singleOrNull()
+                ?: wallets.firstOrNull()
+        } else {
+            null
+        }
+        val isInitializing = !repo.isInitialized && !repo.isUnlocked && wallets.isEmpty()
+
         return WalletUiState(
+            isWalletInitializing = isInitializing,
             activeWallet = activeSummary,
+            lockedWalletTarget = lockedTarget,
             wallets = wallets,
             balance = balanceUi,
             showGrainsUnit = local.showGrainsUnit,
@@ -4338,6 +5401,215 @@ class MainViewModel(
             onboardingState = local.onboarding,
             bannerMessage = local.bannerMessage ?: repo.lastError,
             bannerIsError = local.bannerIsError || (local.bannerMessage == null && repo.lastError != null),
+            layerMode = local.layerMode,
+        )
+    }
+
+    private fun buildEcashUiState(
+        repo: EcashRepoState,
+        local: EcashLocalState,
+    ): EcashUiState {
+        val snap = repo.snapshot
+        val selectedFedId = repo.selectedFederationId ?: snap.federations.firstOrNull()?.federationId
+        val fedNameById = snap.federations.associate { it.federationId to it.displayName }
+
+        val federationsUi = snap.federations.map { fed ->
+            EcashFederationItemUi(
+                federationId = fed.federationId,
+                displayName = fed.displayName,
+                network = fed.network,
+                status = fed.status,
+                isMigrating = fed.isMigrating,
+                custodyMode = fed.custodyMode,
+                threshold = fed.threshold,
+                guardiansTotal = fed.guardiansTotal,
+                guardianUrls = fed.guardianUrls,
+                guardianNames = fed.guardianNames,
+                activeTreeId = fed.activeTreeId,
+                retiredTreeCount = fed.retiredTreeCount,
+                earliestRetiredSunsetUnix = fed.earliestRetiredSunsetUnix,
+                retiredUnspentNoteCount = fed.retiredUnspentNoteCount,
+                retiredUnspentGrains = fed.retiredUnspentGrains,
+                swapFeeGrains = fed.swapFeeGrains,
+                minMeltFeeReserveGrains = fed.minMeltFeeReserveGrains,
+                minMintGrains = fed.minMintGrains,
+                maxMintGrains = fed.maxMintGrains,
+                minMeltGrains = fed.minMeltGrains,
+                maxMeltGrains = fed.maxMeltGrains,
+                standardConfirmations = fed.standardConfirmations,
+                meltBatchIntervalSecs = fed.meltBatchIntervalSecs,
+                epochId = fed.epochId,
+                unspentGrains = fed.unspentGrains,
+                pendingMeltGrains = fed.pendingMeltGrains,
+                pendingChangeGrains = fed.pendingChangeGrains,
+                pendingWithdrawalGrains = fed.pendingWithdrawalGrains,
+                unspentNoteCount = fed.unspentNoteCount,
+                softBalanceCapGrains = fed.softBalanceCapGrains,
+                isSelected = fed.federationId == selectedFedId,
+            )
+        }
+
+        val mintQuotesUi = snap.pendingMintQuotes.map { q ->
+            EcashMintQuoteItemUi(
+                fedId = q.fedId,
+                fedDisplayName = fedNameById[q.fedId] ?: q.fedId.take(12),
+                quoteId = q.quoteId,
+                address = q.address,
+                amountGrains = q.amountGrains,
+                creditedGrains = q.creditedGrains,
+                confirmations = q.confirmations,
+                requiredConfirmations = q.requiredConfirmations,
+                state = q.state,
+                l1Txid = q.l1Txid,
+            )
+        }
+
+        val meltsUi = snap.pendingMelts.map { m ->
+            EcashMeltItemUi(
+                fedId = m.fedId,
+                fedDisplayName = fedNameById[m.fedId] ?: m.fedId.take(12),
+                quoteId = m.quoteId,
+                requestId = m.requestId,
+                targetAddress = m.targetAddress,
+                amountGrains = m.amountGrains,
+                feeReserveGrains = m.feeReserveGrains,
+                pendingChangeGrains = m.pendingChangeGrains,
+                state = m.state,
+                l1Txid = m.l1Txid,
+            )
+        }
+
+        val notesUi = snap.notes.map { n ->
+            EcashNoteItemUi(
+                id = n.id,
+                fedId = n.fedId,
+                fedDisplayName = fedNameById[n.fedId] ?: n.fedId.take(12),
+                treeId = n.treeId,
+                leafIndex = n.leafIndex,
+                amountGrains = n.amount,
+                state = n.state,
+                pendingMeltQuoteId = n.pendingMeltQuoteId,
+                isRetiredTree = n.isRetiredTree,
+            )
+        }
+
+        val activityUi = buildList {
+            // 1. Pending withdrawals & pending deposits first
+            meltsUi.filter { !it.isTerminal }.forEach { m ->
+                add(
+                    EcashActivityItemUi(
+                        id = "melt_${m.quoteId}",
+                        title = "Withdraw to On-Chain",
+                        subtitle = "${m.fedDisplayName} · To ${truncateMiddle(m.targetAddress, 8)}",
+                        netAmountGrains = -m.amountGrains,
+                        statusLabel = m.displayStatus,
+                        statusTone = m.tone,
+                        isPending = true,
+                        mintName = m.fedDisplayName,
+                    ),
+                )
+            }
+            mintQuotesUi.filter { !it.isIssued && !it.state.equals("EXPIRED", true) }.forEach { q ->
+                add(
+                    EcashActivityItemUi(
+                        id = "mint_${q.quoteId}",
+                        title = "Deposit to eCash",
+                        subtitle = "${q.fedDisplayName} · ${q.confirmations}/${q.requiredConfirmations} confs",
+                        netAmountGrains = q.amountGrains,
+                        statusLabel = q.displayStatus,
+                        statusTone = q.tone,
+                        isPending = true,
+                        mintName = q.fedDisplayName,
+                    ),
+                )
+            }
+            // 2. Recorded eCash sends & receives (newest first)
+            repo.activityHistory.forEach { rec ->
+                val mintName = fedNameById[rec.fedId] ?: rec.fedId.take(12)
+                val isSend = rec.kind.equals("SENT", ignoreCase = true)
+                val timeStr = if (rec.timestampEpochMs > 0L) {
+                    formatTimestamp(rec.timestampEpochMs / 1_000L)
+                } else {
+                    "Earlier"
+                }
+                val subtitle = buildList {
+                    if (rec.memo.isNotBlank()) add(rec.memo)
+                    add(mintName)
+                    add(timeStr)
+                }.joinToString(" · ")
+                add(
+                    EcashActivityItemUi(
+                        id = rec.id,
+                        title = if (isSend) "Sent eCash" else "Received eCash",
+                        subtitle = subtitle,
+                        netAmountGrains = if (isSend) -rec.amountGrains else rec.amountGrains,
+                        statusLabel = if (isSend) "Sent" else "Received",
+                        statusTone = if (isSend) StatusTone.NEGATIVE else StatusTone.POSITIVE,
+                        isPending = false,
+                        mintName = mintName,
+                    ),
+                )
+            }
+            // 3. Completed withdrawals & completed deposits
+            meltsUi.filter { it.isTerminal }.forEach { m ->
+                add(
+                    EcashActivityItemUi(
+                        id = "melt_${m.quoteId}",
+                        title = "Withdraw to On-Chain",
+                        subtitle = "${m.fedDisplayName} · To ${truncateMiddle(m.targetAddress, 8)}",
+                        netAmountGrains = -m.amountGrains,
+                        statusLabel = m.displayStatus,
+                        statusTone = m.tone,
+                        isPending = false,
+                        mintName = m.fedDisplayName,
+                    ),
+                )
+            }
+            mintQuotesUi.filter { it.isIssued || it.state.equals("EXPIRED", true) }.forEach { q ->
+                add(
+                    EcashActivityItemUi(
+                        id = "mint_${q.quoteId}",
+                        title = "Deposit to eCash",
+                        subtitle = q.fedDisplayName,
+                        netAmountGrains = q.amountGrains,
+                        statusLabel = q.displayStatus,
+                        statusTone = q.tone,
+                        isPending = false,
+                        mintName = q.fedDisplayName,
+                    ),
+                )
+            }
+        }
+
+        return EcashUiState(
+            isAvailable = repo.isAvailable,
+            isReady = repo.isReady,
+            isBusy = repo.isBusy,
+            busyMessage = repo.busyMessage,
+            networkLabel = repo.network.name,
+            usesSharedWalletSeed = repo.usesSharedWalletSeed,
+            sqisignPubkeyHex = snap.sqisignPubkeyHex,
+            totalUnspentGrains = snap.totalUnspentGrains,
+            totalPendingMeltGrains = snap.totalPendingMeltGrains,
+            totalPendingChangeGrains = snap.totalPendingChangeGrains,
+            totalPendingWithdrawalGrains = snap.totalPendingWithdrawalGrains,
+            totalUnspentNoteCount = snap.federations.sumOf { it.unspentNoteCount },
+            federations = federationsUi,
+            selectedFederationId = selectedFedId,
+            mintQuotes = mintQuotesUi,
+            melts = meltsUi,
+            notes = notesUi,
+            activity = activityUi,
+            activeSheet = local.activeSheet,
+            joinForm = local.joinForm,
+            sendForm = local.sendForm,
+            receiveForm = local.receiveForm,
+            mintForm = local.mintForm,
+            meltForm = local.meltForm,
+            fedDetail = local.fedDetail,
+            removeFederationTargetId = local.removeFederationTargetId,
+            bannerMessage = local.bannerMessage ?: repo.lastError,
+            bannerIsError = local.bannerIsError || (local.bannerMessage == null && repo.lastError != null),
         )
     }
 
@@ -4346,6 +5618,7 @@ class MainViewModel(
         node: NodeConnectionState,
         local: CoinsLocalState,
         vaultBalances: Map<String, VaultBalanceSnapshot>,
+        ecashUi: EcashUiState,
     ): CoinsUiState {
         val wallet = repo.activeWallet
         val network = repo.activeNetwork
@@ -4434,10 +5707,13 @@ class MainViewModel(
             activityQuery = local.activityQuery,
             activityFilter = local.activityFilter,
             activityRows = activityRows,
+            ecashActivity = ecashUi.activity,
             isHistoryScanning = repo.isSyncing,
             selectedTxDetail = local.selectedTxDetail,
             rbfFeeRateInput = local.rbfFeeRateInput,
+            coinsSourceFilter = local.coinsSourceFilter,
             utxos = utxoItems,
+            ecashCoins = ecashUi.notes,
             addressQuery = local.addressQuery,
             addressFilter = local.addressFilter,
             addressUnusedOnly = local.addressUnusedOnly,
@@ -5606,6 +6882,7 @@ class MainViewModel(
 
     private data class WalletLocalState(
         val showGrainsUnit: Boolean = false,
+        val layerMode: WalletLayerMode = WalletLayerMode.ECASH,
         val activeSheet: WalletSheetMode = WalletSheetMode.NONE,
         val sendRecipient: String = "",
         val sendAmount: String = "",
@@ -5630,6 +6907,7 @@ class MainViewModel(
         val activeSegment: CoinsSegment = CoinsSegment.ACTIVITY,
         val activityQuery: String = "",
         val activityFilter: ActivityFilterUi = ActivityFilterUi.ALL,
+        val coinsSourceFilter: CoinsSourceFilterUi = CoinsSourceFilterUi.ALL,
         val selectedTxDetail: TxDetailUi? = null,
         val rbfFeeRateInput: String = "2",
         val selectedUtxoKeys: Set<String> = emptySet(),
@@ -5650,6 +6928,27 @@ class MainViewModel(
         val height: Long,
         val activeProfileId: String?,
         val effectiveNetwork: String?,
+        val mempoolTxSignature: String = "",
+    )
+
+    private data class EcashSyncTrigger(
+        val isUnlocked: Boolean,
+        val walletName: String?,
+        val seedFingerprint: String?,
+        val network: Network,
+    )
+
+    private data class EcashLocalState(
+        val activeSheet: EcashSheetMode = EcashSheetMode.NONE,
+        val joinForm: EcashJoinFormUiState = EcashJoinFormUiState(),
+        val sendForm: EcashSendFormUiState = EcashSendFormUiState(),
+        val receiveForm: EcashReceiveFormUiState = EcashReceiveFormUiState(),
+        val mintForm: EcashMintFormUiState = EcashMintFormUiState(),
+        val meltForm: EcashMeltFormUiState = EcashMeltFormUiState(),
+        val fedDetail: EcashFedDetailUiState = EcashFedDetailUiState(),
+        val removeFederationTargetId: String? = null,
+        val bannerMessage: String? = null,
+        val bannerIsError: Boolean = false,
     )
 
     private data class NodeLocalState(

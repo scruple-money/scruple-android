@@ -43,5 +43,6 @@ screenshots-out/
 # Native build scratch directories
 native/sqisign-jni/target/
 native/scruple-node-jni/target/
+native/scruple-ecash-jni/target/
 native/build-randomx-host/
 

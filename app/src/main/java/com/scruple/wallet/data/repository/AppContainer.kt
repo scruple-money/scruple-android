@@ -7,6 +7,8 @@ import com.scruple.wallet.core.params.Network
 import com.scruple.wallet.data.settings.SettingsRepository
 import com.scruple.wallet.data.store.FileWalletStore
 import com.scruple.wallet.data.store.WalletStore
+import com.scruple.wallet.ecash.EcashBackend
+import com.scruple.wallet.ecash.NativeEcashBackend
 import com.scruple.wallet.miner.MinerController
 import com.scruple.wallet.miner.pow.NativeRandomXHasher
 import com.scruple.wallet.miner.pow.RandomXHasher
@@ -39,6 +41,9 @@ class AppContainer(
     val minerRepository: MinerRepository,
     val embeddedNodeController: EmbeddedNodeController? = null,
     val lanPairingSender: LanPairingSender = OkHttpLanPairingSender(),
+    val ecashRepository: EcashRepository = EcashRepository(
+        ecashBaseDir = File(System.getProperty("java.io.tmpdir") ?: "/tmp", "scruple-ecash"),
+    ),
 ) {
     /**
      * Load wallet metadata and persisted node profiles from disk.
@@ -97,12 +102,14 @@ class AppContainer(
         nodeManager.stopPolling()
         minerRepository.release()
         embeddedNodeController?.stop()
+        ecashRepository.close()
         walletRepository.lockWallet()
     }
 
     companion object {
         private const val WALLETS_DIR_NAME = "wallets"
         private const val NODE_DATA_DIR_NAME = "node"
+        private const val ECASH_DIR_NAME = "ecash"
 
         @Volatile
         private var instance: AppContainer? = null
@@ -125,6 +132,7 @@ class AppContainer(
                 baseDataDir = File(context.applicationContext.filesDir, NODE_DATA_DIR_NAME),
             ),
             useForegroundService: Boolean = true,
+            ecashBackend: EcashBackend = NativeEcashBackend,
         ): AppContainer {
             val appContext = context.applicationContext
             val settingsRepository = SettingsRepository.create(appContext)
@@ -143,6 +151,10 @@ class AppContainer(
                 nodeManager = nodeManager,
                 settingsRepository = settingsRepository,
                 sqisignBackend = sqisignBackend,
+            )
+            val ecashRepository = EcashRepository(
+                ecashBaseDir = File(appContext.filesDir, ECASH_DIR_NAME),
+                backend = ecashBackend,
             )
             val minerController = MinerController(
                 hasherFactory = hasherFactory ?: { NativeRandomXHasher(appContext) },
@@ -163,6 +175,7 @@ class AppContainer(
                 minerController = minerController,
                 minerRepository = minerRepository,
                 embeddedNodeController = embeddedNodeController,
+                ecashRepository = ecashRepository,
             )
         }
     }

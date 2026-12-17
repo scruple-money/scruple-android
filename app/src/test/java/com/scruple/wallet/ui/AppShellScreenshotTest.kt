@@ -81,7 +81,8 @@ class AppShellScreenshotTest {
 
         // Navigate across all 4 tabs
         composeRule.onNodeWithText("Coins").performClick()
-        composeRule.onNodeWithText("UTXOs").assertIsDisplayed()
+        composeRule.onNodeWithText("Coins & Activity").assertIsDisplayed()
+        composeRule.onNodeWithText("Addresses").assertIsDisplayed()
 
         composeRule.onNodeWithText("Mine").performClick()
         composeRule.onNodeWithText("0.00 H/s").assertIsDisplayed()

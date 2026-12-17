@@ -20,6 +20,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.AcUnit
@@ -33,22 +35,38 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SouthWest
 import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.scruple.wallet.ui.coins.CoinsActions
+import com.scruple.wallet.ui.coins.MultisigSheetsHost
+import com.scruple.wallet.ui.coins.MultisigUiState
+import com.scruple.wallet.ui.coins.MultisigVaultsHost
 import com.scruple.wallet.ui.components.AmountText
 import com.scruple.wallet.ui.components.EmptyState
 import com.scruple.wallet.ui.components.ScrupleCard
@@ -63,6 +81,10 @@ import com.scruple.wallet.ui.components.formatGrainsCount
 import com.scruple.wallet.ui.components.formatGrainsToXsl
 import com.scruple.wallet.ui.components.resolveColor
 import com.scruple.wallet.ui.components.truncateMiddle
+import com.scruple.wallet.ui.ecash.EcashActions
+import com.scruple.wallet.ui.ecash.EcashActiveSheetHost
+import com.scruple.wallet.ui.ecash.WalletLayerMode
+import com.scruple.wallet.ui.ecash.ecashWalletItems
 import com.scruple.wallet.ui.theme.ScrupleColors
 import com.scruple.wallet.ui.theme.ScrupleRadius
 import com.scruple.wallet.ui.theme.ScrupleSpacing
@@ -79,165 +101,252 @@ import com.scruple.wallet.ui.theme.tabular
 fun WalletScreen(
     state: WalletUiState = WalletUiState(),
     actions: WalletActions = WalletActions.NoOp,
+    ecashActions: EcashActions = EcashActions.NoOp,
+    multisigState: MultisigUiState = MultisigUiState(),
+    multisigActions: CoinsActions = CoinsActions.NoOp,
     modifier: Modifier = Modifier,
 ) {
     val semantic = MaterialTheme.scrupleColors
+    val resolvedLockedTarget = if (state.activeWallet == null) {
+        state.lockedWalletTarget ?: state.wallets.singleOrNull() ?: state.wallets.firstOrNull()
+    } else {
+        null
+    }
 
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(
-            horizontal = ScrupleSpacing.screenHorizontal,
-            vertical = ScrupleSpacing.md,
-        ),
-        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.sectionGap),
-    ) {
-        // 1. Minimal contextual top bar: Wallet switcher pill + Node sync pill
-        item(key = "wallet_top_bar") {
-            WalletTopBar(
-                activeWallet = state.activeWallet,
-                networkLabel = state.networkLabel,
-                nodeStatus = state.nodeStatus,
-                chainHeight = state.chainHeight,
-                headerHeight = state.headerHeight,
-                onWalletPillClick = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
-                onNodePillClick = actions::onNavigateToNode,
+    if (state.layerMode == WalletLayerMode.VAULTS && state.activeWallet != null) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        horizontal = ScrupleSpacing.screenHorizontal,
+                        vertical = ScrupleSpacing.md,
+                    ),
+                verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.sectionGap),
+            ) {
+                WalletTopBar(
+                    activeWallet = state.activeWallet,
+                    networkLabel = state.networkLabel,
+                    nodeStatus = state.nodeStatus,
+                    chainHeight = state.chainHeight,
+                    headerHeight = state.headerHeight,
+                    onWalletPillClick = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
+                    onNodePillClick = actions::onNavigateToNode,
+                )
+                SegmentedTabs(
+                    options = WalletLayerMode.entries.map { it.label },
+                    selectedIndex = state.layerMode.ordinal,
+                    onSelect = { idx -> actions.onSelectLayerMode(WalletLayerMode.entries[idx]) },
+                )
+            }
+            MultisigVaultsHost(
+                walletOpen = true,
+                state = multisigState,
+                actions = multisigActions,
+                modifier = Modifier.weight(1f),
             )
         }
-
-        // Optional transient banner (status / error)
-        if (!state.bannerMessage.isNullOrBlank()) {
-            item(key = "wallet_banner") {
-                val tone = if (state.bannerIsError) StatusTone.NEGATIVE else StatusTone.POSITIVE
-                val tint = tone.resolveColor()
-                ScrupleCard(
-                    containerColor = tint.copy(alpha = ScrupleColors.BadgeTintAlpha),
-                    borderColor = tint.copy(alpha = 0.35f),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                ) {
-                    Text(
-                        text = state.bannerMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tint,
-                    )
-                }
-            }
-        }
-
-        // 2. Onboarding / Locked state OR Unlocked Balance Hero
-        if (state.activeWallet == null) {
-            item(key = "wallet_empty_onboarding") {
-                WalletNoActiveCard(
-                    hasExistingWallets = state.wallets.isNotEmpty(),
+    } else {
+        LazyColumn(
+            modifier = modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+            contentPadding = PaddingValues(
+                horizontal = ScrupleSpacing.screenHorizontal,
+                vertical = ScrupleSpacing.md,
+            ),
+            verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.sectionGap),
+        ) {
+            // 1. Minimal contextual top bar: Wallet switcher pill + Node sync pill
+            item(key = "wallet_top_bar") {
+                WalletTopBar(
+                    activeWallet = state.activeWallet,
+                    lockedWallet = resolvedLockedTarget,
                     networkLabel = state.networkLabel,
-                    onSelectNetwork = actions::onSelectNetwork,
-                    onCreateWallet = { actions.onOpenSheet(WalletSheetMode.CREATE) },
-                    onRecoverWallet = { actions.onOpenSheet(WalletSheetMode.RECOVER) },
-                    onOpenSwitcher = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
-                    onPairSharedVault = actions::onOpenMultisigPairing,
-                )
-            }
-        } else {
-            item(key = "wallet_balance_hero") {
-                WalletBalanceHeroCard(
-                    balance = state.balance,
-                    showGrains = state.showGrainsUnit,
-                    onToggleUnit = actions::onToggleUnit,
-                    onSendClick = { actions.onOpenSheet(WalletSheetMode.SEND) },
-                    onReceiveClick = { actions.onOpenSheet(WalletSheetMode.RECEIVE) },
-                    onFrozenClick = actions::onNavigateToCoinsUtxos,
+                    nodeStatus = state.nodeStatus,
+                    chainHeight = state.chainHeight,
+                    headerHeight = state.headerHeight,
+                    onWalletPillClick = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
+                    onNodePillClick = actions::onNavigateToNode,
                 )
             }
 
-            item(key = "wallet_shared_vaults_strip") {
-                SharedVaultsQuickStrip(
-                    vaultCount = state.savedMultisigVaultCount,
-                    onOpenVaults = actions::onNavigateToMultisigVaults,
-                    onPairPc = actions::onOpenMultisigPairing,
-                )
-            }
-
-            item(key = "wallet_backup_phrase_strip") {
-                BackupRecoveryPhraseQuickStrip(
-                    onOpenBackup = actions::onOpenRecoveryPhraseBackup,
-                )
-            }
-        }
-
-        // 3. Subtle Active Miner Banner (only while mining or initializing)
-        if (state.activeMiner.isActive || state.activeMiner.isInitializing) {
-            item(key = "wallet_miner_banner") {
-                ActiveMinerStrip(
-                    miner = state.activeMiner,
-                    onOpenMiner = actions::onNavigateToMiner,
-                    onStopMiner = actions::onStopMinerQuick,
-                )
-            }
-        }
-
-        // 4. Recent Activity preview (when wallet is unlocked)
-        if (state.activeWallet != null) {
-            item(key = "recent_activity_header") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
-                ) {
-                    SectionHeader(
-                        title = "Recent Activity",
-                        actionLabel = if (state.recentActivity.isNotEmpty()) "See all" else null,
-                        onAction = actions::onNavigateToCoinsActivity,
-                        modifier = Modifier.weight(1f),
+            // 1b. Direct eCash | On-Chain | Vaults switcher (shown once wallet is unlocked)
+            if (state.activeWallet != null) {
+                item(key = "wallet_layer_switcher") {
+                    SegmentedTabs(
+                        options = WalletLayerMode.entries.map { it.label },
+                        selectedIndex = state.layerMode.ordinal,
+                        onSelect = { idx -> actions.onSelectLayerMode(WalletLayerMode.entries[idx]) },
                     )
                 }
             }
 
-            if (state.isHistoryScanning) {
-                item(key = "history_scanning_pill") {
-                    StatusPill(
-                        text = "Syncing chain history…",
-                        tone = StatusTone.WARNING,
-                        leadingDot = true,
-                    )
-                }
-            }
-
-            if (state.recentActivity.isEmpty()) {
-                item(key = "recent_activity_empty") {
-                    ScrupleCard {
-                        EmptyState(
-                            title = "No transactions yet",
-                            description = "Receive XSL or start solo mining to see incoming coins here.",
-                            icon = Icons.Outlined.AccountBalanceWallet,
-                            primaryActionLabel = "Receive XSL",
-                            onPrimaryAction = { actions.onOpenSheet(WalletSheetMode.RECEIVE) },
+            // Optional transient banner (status / error)
+            if (!state.bannerMessage.isNullOrBlank()) {
+                item(key = "wallet_banner") {
+                    val tone = if (state.bannerIsError) StatusTone.NEGATIVE else StatusTone.POSITIVE
+                    val tint = tone.resolveColor()
+                    ScrupleCard(
+                        containerColor = tint.copy(alpha = ScrupleColors.BadgeTintAlpha),
+                        borderColor = tint.copy(alpha = 0.35f),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            text = state.bannerMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tint,
                         )
                     }
                 }
-            } else {
-                item(key = "recent_activity_list") {
-                    ScrupleCard(contentPadding = PaddingValues(0.dp)) {
-                        val previewRows = state.recentActivity.take(6)
-                        previewRows.forEachIndexed { index, row ->
-                            WalletActivityListRow(
-                                row = row,
-                                onClick = { actions.onOpenTxDetail(row.txidHex) },
-                            )
-                            if (index < previewRows.lastIndex) {
-                                HorizontalDivider(
-                                    color = semantic.hairline,
-                                    modifier = Modifier.padding(horizontal = ScrupleSpacing.md),
+            }
+
+            // 2. Startup loading / Locked unlock prompt / First-time setup OR Unlocked Body
+            if (state.activeWallet == null) {
+                if (state.isWalletInitializing) {
+                    item(key = "wallet_initializing") {
+                        ScrupleCard(contentPadding = PaddingValues(ScrupleSpacing.xl)) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = MaterialTheme.colorScheme.primary,
                                 )
+                                Text(
+                                    text = "Opening wallet…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else if (resolvedLockedTarget != null) {
+                    item(key = "wallet_locked_unlock") {
+                        WalletLockedUnlockCard(
+                            wallet = resolvedLockedTarget,
+                            hasMultipleWallets = state.wallets.size > 1,
+                            onboarding = state.onboardingState,
+                            onPassphraseChanged = actions::onOnboardingPassphraseChanged,
+                            onUnlockSubmit = actions::onUnlockWalletSubmit,
+                            onOpenUnencrypted = { actions.onSelectWallet(resolvedLockedTarget) },
+                            onOpenSwitcher = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
+                        )
+                    }
+                } else {
+                    item(key = "wallet_empty_onboarding") {
+                        WalletFirstTimeSetupCard(
+                            onCreateWallet = { actions.onOpenSheet(WalletSheetMode.CREATE) },
+                            onRecoverWallet = { actions.onOpenSheet(WalletSheetMode.RECOVER) },
+                            onPairSharedVault = actions::onOpenMultisigPairing,
+                        )
+                    }
+                }
+            } else if (state.layerMode == WalletLayerMode.ECASH) {
+                ecashWalletItems(
+                    state = state.ecashState,
+                    showGrains = state.showGrainsUnit,
+                    onToggleUnit = actions::onToggleUnit,
+                    onSwitchToOnChain = { actions.onSelectLayerMode(WalletLayerMode.ON_CHAIN) },
+                    onNavigateToCoinsActivity = actions::onNavigateToCoinsActivity,
+                    actions = ecashActions,
+                )
+            } else {
+                item(key = "wallet_balance_hero") {
+                    WalletBalanceHeroCard(
+                        balance = state.balance,
+                        showGrains = state.showGrainsUnit,
+                        onToggleUnit = actions::onToggleUnit,
+                        onSendClick = { actions.onOpenSheet(WalletSheetMode.SEND) },
+                        onReceiveClick = { actions.onOpenSheet(WalletSheetMode.RECEIVE) },
+                        onFrozenClick = actions::onNavigateToCoinsUtxos,
+                    )
+                }
+            }
+
+            // 3. Subtle Active Miner Banner (only while mining or initializing, in On-Chain view)
+            if (state.layerMode == WalletLayerMode.ON_CHAIN &&
+                (state.activeMiner.isActive || state.activeMiner.isInitializing)
+            ) {
+                item(key = "wallet_miner_banner") {
+                    ActiveMinerStrip(
+                        miner = state.activeMiner,
+                        onOpenMiner = actions::onNavigateToMiner,
+                        onStopMiner = actions::onStopMinerQuick,
+                    )
+                }
+            }
+
+            // 4. Recent On-Chain Activity preview (when wallet is unlocked & in On-Chain mode)
+            if (state.activeWallet != null && state.layerMode == WalletLayerMode.ON_CHAIN) {
+                item(key = "recent_activity_header") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                    ) {
+                        SectionHeader(
+                            title = "Recent Activity",
+                            actionLabel = if (state.recentActivity.isNotEmpty()) "See all" else null,
+                            onAction = actions::onNavigateToCoinsActivity,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                if (state.isHistoryScanning) {
+                    item(key = "history_scanning_pill") {
+                        StatusPill(
+                            text = "Syncing chain history…",
+                            tone = StatusTone.WARNING,
+                            leadingDot = true,
+                        )
+                    }
+                }
+
+                if (state.recentActivity.isEmpty()) {
+                    item(key = "recent_activity_empty") {
+                        ScrupleCard {
+                            EmptyState(
+                                title = "No transactions yet",
+                                description = "Receive XSL or start solo mining to see incoming coins here.",
+                                icon = Icons.Outlined.AccountBalanceWallet,
+                                primaryActionLabel = "Receive XSL",
+                                onPrimaryAction = { actions.onOpenSheet(WalletSheetMode.RECEIVE) },
+                            )
+                        }
+                    }
+                } else {
+                    item(key = "recent_activity_list") {
+                        ScrupleCard(contentPadding = PaddingValues(0.dp)) {
+                            val previewRows = state.recentActivity.take(6)
+                            previewRows.forEachIndexed { index, row ->
+                                WalletActivityListRow(
+                                    row = row,
+                                    onClick = { actions.onOpenTxDetail(row.txidHex) },
+                                )
+                                if (index < previewRows.lastIndex) {
+                                    HorizontalDivider(
+                                        color = semantic.hairline,
+                                        modifier = Modifier.padding(horizontal = ScrupleSpacing.md),
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        item(key = "wallet_bottom_spacer") {
-            Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
+            item(key = "wallet_bottom_spacer") {
+                Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
+            }
         }
     }
 
@@ -279,11 +388,25 @@ fun WalletScreen(
         }
         WalletSheetMode.NONE -> Unit
     }
+
+    // Active eCash Modal Bottom Sheets
+    EcashActiveSheetHost(
+        state = state.ecashState,
+        actions = ecashActions,
+    )
+
+    // Active Shared Vaults (Multisig) Modal Bottom Sheets
+    MultisigSheetsHost(
+        walletOpen = state.activeWallet != null,
+        state = multisigState,
+        actions = multisigActions,
+    )
 }
 
 @Composable
 private fun WalletTopBar(
     activeWallet: WalletSummaryUi?,
+    lockedWallet: WalletSummaryUi? = null,
     networkLabel: String,
     nodeStatus: NodeStatusUi,
     chainHeight: Long,
@@ -314,17 +437,17 @@ private fun WalletTopBar(
             ) {
                 ScrupleIconMark(size = 24.dp)
                 Text(
-                    text = activeWallet?.name ?: "Scruple Wallet",
+                    text = activeWallet?.name ?: lockedWallet?.name ?: "Scruple Wallet",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (activeWallet?.isEncrypted == true) {
+                if (activeWallet?.isEncrypted == true || lockedWallet?.isEncrypted == true) {
                     Icon(
                         imageVector = Icons.Outlined.Lock,
-                        contentDescription = "Encrypted",
-                        tint = semantic.positive,
+                        contentDescription = if (activeWallet != null) "Encrypted" else "Locked",
+                        tint = if (activeWallet != null) semantic.positive else semantic.warning,
                         modifier = Modifier.size(14.dp),
                     )
                 }
@@ -393,16 +516,153 @@ private fun stateNetworkLabelOrDefault(raw: String): String =
     raw.trim().uppercase().ifBlank { "MAINNET" }
 
 @Composable
-private fun WalletNoActiveCard(
-    hasExistingWallets: Boolean,
-    networkLabel: String,
-    onSelectNetwork: (String) -> Unit,
+private fun WalletLockedUnlockCard(
+    wallet: WalletSummaryUi,
+    hasMultipleWallets: Boolean,
+    onboarding: WalletOnboardingUiState,
+    onPassphraseChanged: (String) -> Unit,
+    onUnlockSubmit: () -> Unit,
+    onOpenUnencrypted: () -> Unit,
+    onOpenSwitcher: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    var revealPassphrase by remember(wallet.id) { mutableStateOf(false) }
+
+    ScrupleCard(
+        contentPadding = PaddingValues(ScrupleSpacing.lg),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+        ) {
+            Spacer(modifier = Modifier.height(ScrupleSpacing.xs))
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = ScrupleColors.BadgeTintAlpha)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "Unlock ${wallet.name}",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = if (wallet.isEncrypted) {
+                        "Enter your passphrase to open your wallet."
+                    } else {
+                        "Tap below to open your wallet."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (wallet.isEncrypted) {
+                OutlinedTextField(
+                    value = onboarding.passphrase,
+                    onValueChange = onPassphraseChanged,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Passphrase") },
+                    singleLine = true,
+                    visualTransformation = if (revealPassphrase) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (onboarding.passphrase.isNotEmpty() && !onboarding.isWorking) {
+                                onUnlockSubmit()
+                            }
+                        },
+                    ),
+                    trailingIcon = {
+                        IconButton(onClick = { revealPassphrase = !revealPassphrase }) {
+                            Icon(
+                                imageVector = if (revealPassphrase) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                contentDescription = "Toggle visibility",
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(ScrupleRadius.md),
+                )
+
+                if (!onboarding.errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = onboarding.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.negative,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                Button(
+                    onClick = onUnlockSubmit,
+                    enabled = onboarding.passphrase.isNotEmpty() && !onboarding.isWorking,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                ) {
+                    if (onboarding.isWorking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Unlocking…")
+                    } else {
+                        Text(
+                            text = "Unlock Wallet",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onOpenUnencrypted,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                ) {
+                    Text(
+                        text = "Open Wallet",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
+            }
+
+            if (hasMultipleWallets) {
+                TextButton(
+                    onClick = onOpenSwitcher,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Switch wallet")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WalletFirstTimeSetupCard(
     onCreateWallet: () -> Unit,
     onRecoverWallet: () -> Unit,
-    onOpenSwitcher: () -> Unit,
     onPairSharedVault: () -> Unit,
 ) {
-    val normalizedNet = stateNetworkLabelOrDefault(networkLabel)
     ScrupleCard(
         contentPadding = PaddingValues(ScrupleSpacing.lg),
     ) {
@@ -414,69 +674,31 @@ private fun WalletNoActiveCard(
             Spacer(modifier = Modifier.height(ScrupleSpacing.xs))
             ScrupleWordmark(height = 38.dp)
             Text(
-                text = "Post-quantum SQIsign HD wallet, solo RandomX miner, and node manager.",
+                text = "Post-quantum eCash and self-custody Scruple wallet.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+            Spacer(modifier = Modifier.height(ScrupleSpacing.xxs))
+            Button(
+                onClick = onCreateWallet,
+                shape = CircleShape,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "NETWORK",
-                        style = ScrupleTextStyles.sectionEyebrow,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    StatusPill(
-                        text = normalizedNet,
-                        tone = networkLabelTone(normalizedNet),
-                    )
-                }
-                SegmentedTabs(
-                    options = listOf("Mainnet", "Testnet", "Devnet"),
-                    selectedIndex = networkIndexFromLabel(normalizedNet),
-                    onSelect = { idx -> onSelectNetwork(networkLabelFromIndex(idx)) },
+                Text(
+                    text = "Create Wallet",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 )
             }
-            Spacer(modifier = Modifier.height(ScrupleSpacing.xxs))
-            if (hasExistingWallets) {
-                Button(
-                    onClick = onOpenSwitcher,
-                    shape = CircleShape,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp),
-                ) {
-                    Text("Unlock Existing Wallet")
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+            OutlinedButton(
+                onClick = onRecoverWallet,
+                shape = CircleShape,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
             ) {
-                Button(
-                    onClick = onCreateWallet,
-                    shape = CircleShape,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp),
-                ) {
-                    Text("New Wallet")
-                }
-                OutlinedButton(
-                    onClick = onRecoverWallet,
-                    shape = CircleShape,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp),
-                ) {
-                    Text("Recover")
-                }
+                Text("Recover Wallet")
             }
             TextButton(
                 onClick = onPairSharedVault,
@@ -489,138 +711,6 @@ private fun WalletNoActiveCard(
                 )
                 Spacer(modifier = Modifier.size(6.dp))
                 Text("Pair Shared Vault with PC")
-            }
-        }
-    }
-}
-
-@Composable
-private fun SharedVaultsQuickStrip(
-    vaultCount: Int,
-    onOpenVaults: () -> Unit,
-    onPairPc: () -> Unit,
-) {
-    val semantic = MaterialTheme.scrupleColors
-    ScrupleCard(
-        onClick = onOpenVaults,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = ScrupleColors.BadgeTintAlpha)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Shield,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Column {
-                    Text(
-                        text = if (vaultCount > 0) "Shared Vaults ($vaultCount)" else "Shared Vaults",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = if (vaultCount > 0) {
-                            "View vaults or pair another PC"
-                        } else {
-                            "Protect savings with PC + Phone + Backup"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            OutlinedButton(
-                onClick = onPairPc,
-                shape = CircleShape,
-                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.QrCodeScanner,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                )
-                Spacer(modifier = Modifier.size(5.dp))
-                Text("Pair PC", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-}
-
-@Composable
-private fun BackupRecoveryPhraseQuickStrip(
-    onOpenBackup: () -> Unit,
-) {
-    val semantic = MaterialTheme.scrupleColors
-    ScrupleCard(
-        onClick = onOpenBackup,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(semantic.warning.copy(alpha = ScrupleColors.BadgeTintAlpha)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Key,
-                        contentDescription = null,
-                        tint = semantic.warning,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Column {
-                    Text(
-                        text = "Back Up Recovery Phrase",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "View your 24-word recovery phrase offline",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            OutlinedButton(
-                onClick = onOpenBackup,
-                shape = CircleShape,
-                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text("Back Up", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -689,21 +779,100 @@ private fun WalletBalanceHeroCard(
                     style = MaterialTheme.typography.bodySmall.tabular(),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
 
-                if (balance.unconfirmedIncomingGrains > 0L) {
-                    Text(
-                        text = "Est. after confirm: ℈${formatGrainsToXsl(balance.estimatedAfterConfirmGrains)} XSL",
-                        style = MaterialTheme.typography.bodySmall.tabular().copy(fontWeight = FontWeight.Medium),
-                        color = semantic.warning,
-                    )
+            // Dedicated Unconfirmed (Mempool) Balance Card whenever any mempool tx affects the wallet
+            val hasUnconfirmedMempool = balance.unconfirmedIncomingGrains > 0L ||
+                balance.pendingOutgoingGrains > 0L ||
+                balance.unconfirmedTxCount > 0
+            if (hasUnconfirmedMempool) {
+                val mempoolTone = if (balance.unconfirmedReceivedGrains > 0L) StatusTone.POSITIVE else StatusTone.WARNING
+                val mempoolTint = mempoolTone.resolveColor()
+                ScrupleCard(
+                    containerColor = mempoolTint.copy(alpha = 0.08f),
+                    borderColor = mempoolTint.copy(alpha = 0.32f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Schedule,
+                                    contentDescription = null,
+                                    tint = mempoolTint,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "UNCONFIRMED (MEMPOOL)",
+                                    style = ScrupleTextStyles.sectionEyebrow,
+                                    color = mempoolTint,
+                                )
+                            }
+                            val txCount = balance.unconfirmedTxCount.coerceAtLeast(1)
+                            StatusPill(
+                                text = "$txCount pending tx${if (txCount == 1) "" else "s"}",
+                                tone = mempoolTone,
+                                leadingDot = true,
+                            )
+                        }
+
+                        if (balance.unconfirmedIncomingGrains > 0L) {
+                            val estText = if (showGrains) {
+                                "Est. after confirm: ${formatGrainsCount(balance.estimatedAfterConfirmGrains)} gr"
+                            } else {
+                                "Est. after confirm: ℈${formatGrainsToXsl(balance.estimatedAfterConfirmGrains)} XSL"
+                            }
+                            Text(
+                                text = estText,
+                                style = MaterialTheme.typography.titleSmall.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (balance.unconfirmedReceivedGrains > 0L) {
+                                StatusPill(
+                                    text = "Incoming +℈${formatGrainsToXsl(balance.unconfirmedReceivedGrains)} (unconfirmed)",
+                                    tone = StatusTone.POSITIVE,
+                                    icon = Icons.Outlined.Schedule,
+                                )
+                            }
+                            if (balance.unconfirmedChangeGrains > 0L) {
+                                StatusPill(
+                                    text = "Change +℈${formatGrainsToXsl(balance.unconfirmedChangeGrains)} (unconfirmed)",
+                                    tone = StatusTone.WARNING,
+                                    icon = Icons.Outlined.Schedule,
+                                )
+                            }
+                            if (balance.pendingOutgoingGrains > 0L) {
+                                StatusPill(
+                                    text = "Pending Out ℈${formatGrainsToXsl(balance.pendingOutgoingGrains)}",
+                                    tone = StatusTone.INFO,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            // Conditional breakdown chips (Unconfirmed Change / Incoming / Immature / Frozen / Pending Out)
-            val hasBreakdown = balance.unconfirmedIncomingGrains > 0L ||
-                balance.frozenCount > 0 ||
-                balance.immatureGrains > 0L ||
-                balance.pendingOutgoingGrains > 0L
+            // Conditional breakdown chips (Immature / Frozen)
+            val hasBreakdown = balance.frozenCount > 0 || balance.immatureGrains > 0L
             if (hasBreakdown) {
                 Row(
                     modifier = Modifier
@@ -712,20 +881,6 @@ private fun WalletBalanceHeroCard(
                     horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (balance.unconfirmedChangeGrains > 0L) {
-                        StatusPill(
-                            text = "Change +℈${formatGrainsToXsl(balance.unconfirmedChangeGrains)} (unconfirmed)",
-                            tone = StatusTone.WARNING,
-                            icon = Icons.Outlined.Schedule,
-                        )
-                    }
-                    if (balance.unconfirmedReceivedGrains > 0L) {
-                        StatusPill(
-                            text = "Incoming +℈${formatGrainsToXsl(balance.unconfirmedReceivedGrains)} (unconfirmed)",
-                            tone = StatusTone.POSITIVE,
-                            icon = Icons.Outlined.Schedule,
-                        )
-                    }
                     if (balance.immatureGrains > 0L) {
                         StatusPill(
                             text = "Immature ℈${formatGrainsToXsl(balance.immatureGrains)}",
@@ -739,12 +894,6 @@ private fun WalletBalanceHeroCard(
                             tone = StatusTone.FROZEN,
                             icon = Icons.Outlined.AcUnit,
                             modifier = Modifier.clickable(onClick = onFrozenClick),
-                        )
-                    }
-                    if (balance.pendingOutgoingGrains > 0L) {
-                        StatusPill(
-                            text = "Pending Out ℈${formatGrainsToXsl(balance.pendingOutgoingGrains)}",
-                            tone = StatusTone.INFO,
                         )
                     }
                 }
