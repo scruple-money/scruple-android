@@ -94,6 +94,7 @@ import com.scruple.wallet.ui.components.formatGrainsCount
 import com.scruple.wallet.ui.components.formatGrainsToXsl
 import com.scruple.wallet.ui.components.resolveColor
 import com.scruple.wallet.ui.components.truncateMiddle
+import com.scruple.wallet.ui.ecash.EcashNoteItemUi
 import com.scruple.wallet.ui.theme.ScrupleColors
 import com.scruple.wallet.ui.theme.ScrupleRadius
 import com.scruple.wallet.ui.theme.ScrupleSpacing
@@ -146,10 +147,12 @@ fun CoinsScreen(
                     }
                 }
 
+                val visibleSegments = CoinsSegment.visibleTabs
+                val selectedIdx = visibleSegments.indexOf(state.activeSegment).coerceAtLeast(0)
                 SegmentedTabs(
-                    options = CoinsSegment.entries.map { it.label },
-                    selectedIndex = state.activeSegment.ordinal,
-                    onSelect = { idx -> actions.onSelectSegment(CoinsSegment.entries[idx]) },
+                    options = visibleSegments.map { it.label },
+                    selectedIndex = selectedIdx,
+                    onSelect = { idx -> actions.onSelectSegment(visibleSegments[idx]) },
                 )
 
                 if (!state.statusBanner.isNullOrBlank()) {
@@ -175,66 +178,18 @@ fun CoinsScreen(
                     ScrupleCard {
                         EmptyState(
                             title = "No wallet unlocked",
-                            description = "Open or create a wallet on the Wallet tab to inspect activity, UTXOs, addresses, and multisig vaults.",
+                            description = "Open or create a wallet on the Wallet tab to view your activity, coins, and addresses.",
                             icon = Icons.Outlined.Toll,
                         )
                     }
                 }
             } else if (!state.walletOpen && state.activeSegment == CoinsSegment.MULTISIG) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = ScrupleSpacing.screenHorizontal),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    ScrupleCard(contentPadding = PaddingValues(ScrupleSpacing.lg)) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Shield,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(36.dp),
-                            )
-                            Text(
-                                text = "Shared Vaults",
-                                style = MaterialTheme.typography.titleLarge,
-                            )
-                            Text(
-                                text = "Pair this phone with your PC to protect savings with 2-of-3 (PC + Phone + Paper Backup), 2-of-2, or 3-of-5 security.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Button(
-                                onClick = actions::onOpenMultisigPairing,
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(50.dp),
-                            ) {
-                                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.size(8.dp))
-                                Text("Pair Vault with PC")
-                            }
-                            if (state.multisig.hasExistingWallets) {
-                                OutlinedButton(
-                                    onClick = actions::onMultisigUnlockExistingWallet,
-                                    shape = CircleShape,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(46.dp),
-                                ) {
-                                    Icon(Icons.Outlined.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.size(6.dp))
-                                    Text("Unlock Existing Wallet")
-                                }
-                            }
-                        }
-                    }
-                }
+                MultisigVaultsHost(
+                    walletOpen = false,
+                    state = state.multisig,
+                    actions = actions,
+                    modifier = Modifier.weight(1f),
+                )
             } else {
                 when (state.activeSegment) {
                     CoinsSegment.ACTIVITY -> ActivitySegmentContent(
@@ -335,65 +290,11 @@ fun CoinsScreen(
         )
     }
 
-    if (state.multisig.showCreateVaultSheet) {
-        CreateMultisigVaultSheet(
-            state = state.multisig,
-            actions = actions,
-            onDismiss = actions::onDismissCreateVaultSheet,
-        )
-    }
-
-    if (state.multisig.pairing.visible) {
-        MultisigPairingSheet(
-            state = state.multisig.pairing,
-            actions = actions,
-            onDismiss = actions::onDismissMultisigPairing,
-        )
-    }
-
-    if (state.multisig.cosignSheet.visible) {
-        MultisigCosignSheet(
-            state = state.multisig.cosignSheet,
-            walletOpen = state.walletOpen,
-            actions = actions,
-            onDismiss = actions::onMultisigDismissCosignSheet,
-        )
-    }
-
-    if (state.multisig.recoverySheet.visible) {
-        RestoreVaultSheet(
-            state = state.multisig.recoverySheet,
-            actions = actions,
-            onDismiss = actions::onMultisigDismissRestoreSheet,
-        )
-    }
-
-    state.multisig.exportVaultQrModal?.let { modal ->
-        ExportVaultQrSheet(
-            modal = modal,
-            onCopy = actions::onMultisigCopyExportVaultQr,
-            onShare = actions::onMultisigShareExportVaultQr,
-            onDismiss = actions::onMultisigDismissExportVaultQr,
-        )
-    }
-
-    state.multisig.deleteVaultTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = actions::onMultisigDismissDeleteVault,
-            title = { Text("Remove '${target.name}'?") },
-            text = {
-                Text(
-                    "This removes the saved vault view from this phone. Your phone's private key and on-chain funds are NOT deleted, and you can re-import the vault anytime using its QR code.",
-                )
-            },
-            confirmButton = {
-                Button(onClick = actions::onMultisigConfirmDeleteVault) { Text("Remove") }
-            },
-            dismissButton = {
-                TextButton(onClick = actions::onMultisigDismissDeleteVault) { Text("Cancel") }
-            },
-        )
-    }
+    MultisigSheetsHost(
+        walletOpen = state.walletOpen,
+        state = state.multisig,
+        actions = actions,
+    )
 
     if (state.editingLabelTargetKey != null) {
         AlertDialog(
@@ -419,8 +320,153 @@ fun CoinsScreen(
     }
 }
 
+/**
+ * Public host rendering Shared Vaults (Multisig) directly on the Wallet tab (or in legacy Multisig views).
+ */
+@Composable
+fun MultisigVaultsHost(
+    walletOpen: Boolean,
+    state: MultisigUiState,
+    actions: CoinsActions,
+    modifier: Modifier = Modifier,
+) {
+    if (!walletOpen) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = ScrupleSpacing.screenHorizontal, vertical = ScrupleSpacing.md),
+            contentAlignment = Alignment.Center,
+        ) {
+            ScrupleCard(contentPadding = PaddingValues(ScrupleSpacing.lg)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Shield,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(36.dp),
+                    )
+                    Text(
+                        text = "Shared Vaults",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    Text(
+                        text = "Pair this phone with your PC to protect savings with 2-of-3 (PC + Phone + Paper Backup), 2-of-2, or 3-of-5 security.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = actions::onOpenMultisigPairing,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp),
+                    ) {
+                        Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Pair Vault with PC")
+                    }
+                    if (state.hasExistingWallets) {
+                        OutlinedButton(
+                            onClick = actions::onMultisigUnlockExistingWallet,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                        ) {
+                            Icon(Icons.Outlined.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Unlock Existing Wallet")
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        MultisigSegmentContent(
+            state = state,
+            actions = actions,
+            modifier = modifier,
+        )
+    }
+}
+
+/**
+ * Public host for all Shared Vaults (Multisig) modal sheets & confirmation dialogs,
+ * usable from both [WalletScreen] and [CoinsScreen].
+ */
+@Composable
+fun MultisigSheetsHost(
+    walletOpen: Boolean,
+    state: MultisigUiState,
+    actions: CoinsActions,
+) {
+    if (state.showCreateVaultSheet) {
+        CreateMultisigVaultSheet(
+            state = state,
+            actions = actions,
+            onDismiss = actions::onDismissCreateVaultSheet,
+        )
+    }
+
+    if (state.pairing.visible) {
+        MultisigPairingSheet(
+            state = state.pairing,
+            actions = actions,
+            onDismiss = actions::onDismissMultisigPairing,
+        )
+    }
+
+    if (state.cosignSheet.visible) {
+        MultisigCosignSheet(
+            state = state.cosignSheet,
+            walletOpen = walletOpen,
+            actions = actions,
+            onDismiss = actions::onMultisigDismissCosignSheet,
+        )
+    }
+
+    if (state.recoverySheet.visible) {
+        RestoreVaultSheet(
+            state = state.recoverySheet,
+            actions = actions,
+            onDismiss = actions::onMultisigDismissRestoreSheet,
+        )
+    }
+
+    state.exportVaultQrModal?.let { modal ->
+        ExportVaultQrSheet(
+            modal = modal,
+            onCopy = actions::onMultisigCopyExportVaultQr,
+            onShare = actions::onMultisigShareExportVaultQr,
+            onDismiss = actions::onMultisigDismissExportVaultQr,
+        )
+    }
+
+    state.deleteVaultTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = actions::onMultisigDismissDeleteVault,
+            title = { Text("Remove '${target.name}'?") },
+            text = {
+                Text(
+                    "This removes the saved vault view from this phone. Your phone's private key and on-chain funds are NOT deleted, and you can re-import the vault anytime using its QR code.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = actions::onMultisigConfirmDeleteVault) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = actions::onMultisigDismissDeleteVault) { Text("Cancel") }
+            },
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Segment 0: Activity
+// Segment 0: Activity (On-Chain + eCash unified)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -431,20 +477,49 @@ private fun ActivitySegmentContent(
 ) {
     val semantic = MaterialTheme.scrupleColors
     val query = state.activityQuery.trim().lowercase()
-    val filtered = state.activityRows.filter { row ->
-        val filterOk = when (state.activityFilter) {
-            ActivityFilterUi.ALL -> true
-            ActivityFilterUi.RECEIVED -> row.kind == WalletHistoryKind.RECEIVED
-            ActivityFilterUi.SENT -> row.kind == WalletHistoryKind.SENT
-            ActivityFilterUi.MINED -> row.kind == WalletHistoryKind.MINED
-            ActivityFilterUi.SELF -> row.kind == WalletHistoryKind.SELF_TRANSFER
+    val filteredOnChain = if (state.activityFilter == ActivityFilterUi.ECASH) {
+        emptyList()
+    } else {
+        state.activityRows.filter { row ->
+            val filterOk = when (state.activityFilter) {
+                ActivityFilterUi.ALL -> true
+                ActivityFilterUi.ECASH -> false
+                ActivityFilterUi.RECEIVED -> row.kind == WalletHistoryKind.RECEIVED
+                ActivityFilterUi.SENT -> row.kind == WalletHistoryKind.SENT
+                ActivityFilterUi.MINED -> row.kind == WalletHistoryKind.MINED
+                ActivityFilterUi.SELF -> row.kind == WalletHistoryKind.SELF_TRANSFER
+            }
+            val queryOk = query.isEmpty() ||
+                row.txidHex.lowercase().contains(query) ||
+                row.counterparty.lowercase().contains(query) ||
+                (row.label?.lowercase()?.contains(query) == true)
+            filterOk && queryOk
         }
-        val queryOk = query.isEmpty() ||
-            row.txidHex.lowercase().contains(query) ||
-            row.counterparty.lowercase().contains(query) ||
-            (row.label?.lowercase()?.contains(query) == true)
-        filterOk && queryOk
     }
+
+    val filteredEcash = if (state.activityFilter == ActivityFilterUi.MINED ||
+        state.activityFilter == ActivityFilterUi.SELF
+    ) {
+        emptyList()
+    } else {
+        state.ecashActivity.filter { item ->
+            val filterOk = when (state.activityFilter) {
+                ActivityFilterUi.ALL, ActivityFilterUi.ECASH -> true
+                ActivityFilterUi.RECEIVED -> item.netAmountGrains > 0L
+                ActivityFilterUi.SENT -> item.netAmountGrains < 0L
+                ActivityFilterUi.MINED, ActivityFilterUi.SELF -> false
+            }
+            val queryOk = query.isEmpty() ||
+                item.title.lowercase().contains(query) ||
+                item.subtitle.lowercase().contains(query) ||
+                item.mintName.lowercase().contains(query) ||
+                item.statusLabel.lowercase().contains(query)
+            filterOk && queryOk
+        }
+    }
+
+    val hasAnyActivity = state.activityRows.isNotEmpty() || state.ecashActivity.isNotEmpty()
+    val hasFilteredResults = filteredOnChain.isNotEmpty() || filteredEcash.isNotEmpty()
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -461,7 +536,7 @@ private fun ActivitySegmentContent(
                     value = state.activityQuery,
                     onValueChange = actions::onActivityQueryChanged,
                     modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("Search txid, address, or label") },
+                    placeholder = { Text("Search activity, address, or mint") },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Outlined.Search,
@@ -489,33 +564,58 @@ private fun ActivitySegmentContent(
             }
         }
 
-        if (filtered.isEmpty()) {
+        if (!hasFilteredResults) {
             item(key = "activity_empty") {
                 ScrupleCard {
                     EmptyState(
-                        title = if (state.activityRows.isEmpty()) "No transactions yet" else "No matching transactions",
-                        description = if (state.activityRows.isEmpty()) {
-                            "Your confirmed, mined, and pending mempool transactions will appear here."
+                        title = if (!hasAnyActivity) "No activity yet" else "No matching activity",
+                        description = if (!hasAnyActivity) {
+                            "Your on-chain and eCash payments, deposits, and withdrawals will appear here."
                         } else {
-                            "Try clearing the search query or switching the direction filter."
+                            "Try clearing the search query or switching filters."
                         },
                         icon = Icons.Outlined.Toll,
                     )
                 }
             }
         } else {
-            item(key = "activity_card_list") {
-                ScrupleCard(contentPadding = PaddingValues(0.dp)) {
-                    filtered.forEachIndexed { idx, row ->
-                        WalletActivityListRow(
-                            row = row,
-                            onClick = { actions.onOpenTxDetail(row.txidHex) },
-                        )
-                        if (idx < filtered.lastIndex) {
-                            HorizontalDivider(
-                                color = semantic.hairline,
-                                modifier = Modifier.padding(horizontal = ScrupleSpacing.md),
+            if (filteredEcash.isNotEmpty()) {
+                item(key = "ecash_activity_header") {
+                    SectionHeader(title = "eCash Activity")
+                }
+                item(key = "ecash_activity_list") {
+                    ScrupleCard(contentPadding = PaddingValues(0.dp)) {
+                        filteredEcash.forEachIndexed { idx, item ->
+                            EcashActivityRow(item = item)
+                            if (idx < filteredEcash.lastIndex) {
+                                HorizontalDivider(
+                                    color = semantic.hairline,
+                                    modifier = Modifier.padding(horizontal = ScrupleSpacing.md),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (filteredOnChain.isNotEmpty()) {
+                if (filteredEcash.isNotEmpty()) {
+                    item(key = "onchain_activity_header") {
+                        SectionHeader(title = "On-Chain Activity")
+                    }
+                }
+                item(key = "activity_card_list") {
+                    ScrupleCard(contentPadding = PaddingValues(0.dp)) {
+                        filteredOnChain.forEachIndexed { idx, row ->
+                            WalletActivityListRow(
+                                row = row,
+                                onClick = { actions.onOpenTxDetail(row.txidHex) },
                             )
+                            if (idx < filteredOnChain.lastIndex) {
+                                HorizontalDivider(
+                                    color = semantic.hairline,
+                                    modifier = Modifier.padding(horizontal = ScrupleSpacing.md),
+                                )
+                            }
                         }
                     }
                 }
@@ -524,8 +624,59 @@ private fun ActivitySegmentContent(
     }
 }
 
+@Composable
+private fun EcashActivityRow(item: EcashActivityItemUi) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ScrupleSpacing.md, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                StatusPill(text = "eCash", tone = StatusTone.INFO)
+            }
+            Text(
+                text = item.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            SignedAmountText(
+                netGrains = item.netAmountGrains,
+                style = MaterialTheme.typography.titleSmall.tabular(),
+            )
+            StatusPill(
+                text = item.statusLabel,
+                tone = item.statusTone,
+                leadingDot = item.isPending,
+            )
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Segment 1: UTXOs (Coin Control)
+// Segment 1: Coins (On-Chain + eCash unified)
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -536,6 +687,14 @@ private fun UtxosSegmentContent(
 ) {
     val semantic = MaterialTheme.scrupleColors
     val bottomPadding = if (state.selectedUtxos.isNotEmpty()) 96.dp else ScrupleSpacing.xl
+    val showOnChain = state.coinsSourceFilter != CoinsSourceFilterUi.ECASH
+    val showEcash = state.coinsSourceFilter != CoinsSourceFilterUi.ON_CHAIN
+    val visibleEcashCoins = if (showEcash) {
+        state.ecashCoins.filter { !it.state.equals("SPENT", ignoreCase = true) }
+    } else {
+        emptyList()
+    }
+    val visibleOnChain = if (showOnChain) state.utxos else emptyList()
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -546,65 +705,143 @@ private fun UtxosSegmentContent(
         ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item(key = "utxo_toolbar") {
+        item(key = "coins_source_filter") {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm)) {
-                    OutlinedButton(
-                        onClick = actions::onSelectAllSpendable,
-                        shape = CircleShape,
-                        border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text("Select spendable", style = MaterialTheme.typography.labelMedium)
-                    }
-                    if (state.selectedUtxos.isNotEmpty()) {
-                        TextButton(
-                            onClick = actions::onClearUtxoSelection,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                        ) {
-                            Text("Clear", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
-                if (state.frozenUtxoCount > 0) {
-                    StatusPill(
-                        text = "${state.frozenUtxoCount} frozen · ℈${formatGrainsToXsl(state.frozenUtxoSumGrains)}",
-                        tone = StatusTone.FROZEN,
-                        icon = Icons.Outlined.AcUnit,
+                CoinsSourceFilterUi.entries.forEach { filter ->
+                    FilterChipPill(
+                        label = filter.label,
+                        selected = state.coinsSourceFilter == filter,
+                        onClick = { actions.onCoinsSourceFilterSelected(filter) },
                     )
                 }
             }
         }
 
-        if (state.utxos.isEmpty()) {
+        if (showOnChain && visibleOnChain.isNotEmpty()) {
+            item(key = "utxo_toolbar") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm)) {
+                        OutlinedButton(
+                            onClick = actions::onSelectAllSpendable,
+                            shape = CircleShape,
+                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("Select spendable", style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (state.selectedUtxos.isNotEmpty()) {
+                            TextButton(
+                                onClick = actions::onClearUtxoSelection,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            ) {
+                                Text("Clear", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                    if (state.frozenUtxoCount > 0) {
+                        StatusPill(
+                            text = "${state.frozenUtxoCount} frozen · ℈${formatGrainsToXsl(state.frozenUtxoSumGrains)}",
+                            tone = StatusTone.FROZEN,
+                            icon = Icons.Outlined.AcUnit,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (visibleEcashCoins.isEmpty() && visibleOnChain.isEmpty()) {
             item(key = "utxos_empty") {
                 ScrupleCard {
                     EmptyState(
-                        title = "No live coins (UTXOs)",
-                        description = "Receive or mine XSL to inspect, label, freeze, and control individual coins.",
+                        title = "No coins yet",
+                        description = "Receive XSL, add eCash, or mine blocks to view and manage your coins here.",
                         icon = Icons.Outlined.Toll,
                     )
                 }
             }
         } else {
-            items(items = state.utxos, key = { it.outpointKey }) { utxo ->
-                UtxoControlCard(
-                    utxo = utxo,
-                    onToggleSelect = { actions.onToggleUtxoSelection(utxo.outpointKey) },
-                    onToggleFreeze = { actions.onToggleFreezeUtxo(utxo.outpointKey) },
-                    onEditLabel = {
-                        actions.onStartEditLabel(
-                            key = utxo.outpointKey,
-                            title = "Label UTXO ${utxo.outpointKey}",
-                            currentLabel = utxo.label.orEmpty(),
-                        )
-                    },
+            if (visibleEcashCoins.isNotEmpty()) {
+                item(key = "ecash_coins_header") {
+                    SectionHeader(title = "eCash Coins (${visibleEcashCoins.size})")
+                }
+                items(items = visibleEcashCoins, key = { "ecash_${it.id}" }) { coin ->
+                    EcashCoinCard(coin = coin)
+                }
+            }
+            if (visibleOnChain.isNotEmpty()) {
+                if (visibleEcashCoins.isNotEmpty()) {
+                    item(key = "onchain_coins_header") {
+                        SectionHeader(title = "On-Chain Coins (${visibleOnChain.size})")
+                    }
+                }
+                items(items = visibleOnChain, key = { it.outpointKey }) { utxo ->
+                    UtxoControlCard(
+                        utxo = utxo,
+                        onToggleSelect = { actions.onToggleUtxoSelection(utxo.outpointKey) },
+                        onToggleFreeze = { actions.onToggleFreezeUtxo(utxo.outpointKey) },
+                        onEditLabel = {
+                            actions.onStartEditLabel(
+                                key = utxo.outpointKey,
+                                title = "Label Coin",
+                                currentLabel = utxo.label.orEmpty(),
+                            )
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashCoinCard(coin: EcashNoteItemUi) {
+    val semantic = MaterialTheme.scrupleColors
+    ScrupleCard(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "℈${formatGrainsToXsl(coin.amountGrains)} XSL",
+                        style = MaterialTheme.typography.titleMedium.tabular(),
+                        color = if (coin.state == "UNSPENT") semantic.positive else MaterialTheme.colorScheme.onSurface,
+                    )
+                    StatusPill(text = "eCash", tone = StatusTone.INFO)
+                }
+                Text(
+                    text = "${coin.fedDisplayName} · ${formatGrainsCount(coin.amountGrains)} gr",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
+            StatusPill(
+                text = coin.displayStatus,
+                tone = coin.tone,
+                leadingDot = coin.displayStatus == "Pending",
+            )
         }
     }
 }

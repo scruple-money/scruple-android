@@ -1,6 +1,8 @@
 package com.scruple.wallet.ui.wallet
 
 import com.scruple.wallet.ui.components.StatusTone
+import com.scruple.wallet.ui.ecash.EcashUiState
+import com.scruple.wallet.ui.ecash.WalletLayerMode
 
 enum class WalletHistoryKind(val label: String, val tone: StatusTone) {
     MINED("Mined", StatusTone.MINED),
@@ -211,7 +213,9 @@ data class WalletOnboardingUiState(
 )
 
 data class WalletUiState(
+    val isWalletInitializing: Boolean = false,
     val activeWallet: WalletSummaryUi? = null,
+    val lockedWalletTarget: WalletSummaryUi? = null,
     val wallets: List<WalletSummaryUi> = emptyList(),
     val balance: BalanceBreakdownUi = BalanceBreakdownUi(),
     val showGrainsUnit: Boolean = false,
@@ -229,6 +233,8 @@ data class WalletUiState(
     val onboardingState: WalletOnboardingUiState = WalletOnboardingUiState(),
     val bannerMessage: String? = null,
     val bannerIsError: Boolean = false,
+    val layerMode: WalletLayerMode = WalletLayerMode.ECASH,
+    val ecashState: EcashUiState = EcashUiState(),
 )
 
 /**
@@ -236,6 +242,7 @@ data class WalletUiState(
  */
 interface WalletActions {
     fun onToggleUnit() {}
+    fun onSelectLayerMode(mode: WalletLayerMode) {}
     fun onSelectNetwork(networkLabel: String) {}
     fun onOpenSheet(mode: WalletSheetMode) {}
     fun onDismissSheet() {}

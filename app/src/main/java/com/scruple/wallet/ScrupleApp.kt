@@ -39,6 +39,7 @@ import com.scruple.wallet.ui.coins.CoinsActions
 import com.scruple.wallet.ui.coins.CoinsScreen
 import com.scruple.wallet.ui.coins.CoinsUiState
 import com.scruple.wallet.ui.components.QrScannerDialog
+import com.scruple.wallet.ui.ecash.EcashActions
 import com.scruple.wallet.ui.miner.MinerActions
 import com.scruple.wallet.ui.miner.MinerScreen
 import com.scruple.wallet.ui.miner.MinerUiState
@@ -120,6 +121,7 @@ fun ScrupleApp(
         onSelectDestination = viewModel::selectDestination,
         walletState = walletState,
         walletActions = viewModel.walletActions,
+        ecashActions = viewModel.ecashActions,
         coinsState = coinsState,
         coinsActions = viewModel.coinsActions,
         minerState = minerState,
@@ -147,6 +149,7 @@ fun ScrupleAppContent(
     onSelectDestination: (ScrupleDestination) -> Unit = {},
     walletState: WalletUiState = WalletUiState(),
     walletActions: WalletActions = WalletActions.NoOp,
+    ecashActions: EcashActions = EcashActions.NoOp,
     coinsState: CoinsUiState = CoinsUiState(),
     coinsActions: CoinsActions = CoinsActions.NoOp,
     minerState: MinerUiState = MinerUiState(),
@@ -208,6 +211,9 @@ fun ScrupleAppContent(
             ScrupleDestination.WALLET -> WalletScreen(
                 state = walletState,
                 actions = walletActions,
+                ecashActions = ecashActions,
+                multisigState = coinsState.multisig,
+                multisigActions = coinsActions,
                 modifier = contentModifier,
             )
             ScrupleDestination.COINS -> CoinsScreen(

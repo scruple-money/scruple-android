@@ -1,23 +1,48 @@
 package com.scruple.wallet.ui.coins
 
 import com.scruple.wallet.core.model.CosignerRole
+import com.scruple.wallet.ui.components.StatusTone
+import com.scruple.wallet.ui.ecash.EcashNoteItemUi
 import com.scruple.wallet.ui.wallet.WalletActivityRowUi
 import com.scruple.wallet.ui.wallet.WalletHistoryKind
 
 enum class CoinsSegment(val label: String) {
     ACTIVITY("Activity"),
-    UTXOS("UTXOs"),
+    UTXOS("Coins"),
     ADDRESSES("Addresses"),
-    MULTISIG("Multisig"),
+    MULTISIG("Vaults");
+
+    companion object {
+        /** Visible segments on the Coins tab (Vaults live on the Wallet tab). */
+        val visibleTabs: List<CoinsSegment> = listOf(ACTIVITY, UTXOS, ADDRESSES)
+    }
 }
 
 enum class ActivityFilterUi(val label: String) {
     ALL("All"),
+    ECASH("eCash"),
     RECEIVED("Received"),
     SENT("Sent"),
     MINED("Mined"),
     SELF("Self"),
 }
+
+enum class CoinsSourceFilterUi(val label: String) {
+    ALL("All"),
+    ON_CHAIN("On-Chain"),
+    ECASH("eCash"),
+}
+
+data class EcashActivityItemUi(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val netAmountGrains: Long,
+    val statusLabel: String,
+    val statusTone: StatusTone,
+    val isPending: Boolean,
+    val mintName: String,
+)
 
 enum class AddressFilterUi(val label: String) {
     ALL("All"),
@@ -271,15 +296,18 @@ data class MultisigUiState(
 data class CoinsUiState(
     val walletOpen: Boolean = true,
     val activeSegment: CoinsSegment = CoinsSegment.ACTIVITY,
-    // Activity
+    // Activity (On-Chain + eCash)
     val activityQuery: String = "",
     val activityFilter: ActivityFilterUi = ActivityFilterUi.ALL,
     val activityRows: List<WalletActivityRowUi> = emptyList(),
+    val ecashActivity: List<EcashActivityItemUi> = emptyList(),
     val isHistoryScanning: Boolean = false,
     val selectedTxDetail: TxDetailUi? = null,
     val rbfFeeRateInput: String = "2",
-    // UTXOs
+    // Coins (On-Chain + eCash)
+    val coinsSourceFilter: CoinsSourceFilterUi = CoinsSourceFilterUi.ALL,
     val utxos: List<UtxoItemUi> = emptyList(),
+    val ecashCoins: List<EcashNoteItemUi> = emptyList(),
     // Addresses
     val addressQuery: String = "",
     val addressFilter: AddressFilterUi = AddressFilterUi.ALL,
@@ -312,7 +340,8 @@ interface CoinsActions {
     fun onRbfFeeRateChanged(value: String) {}
     fun onBumpFeeConfirm(txidHex: String, newFeeRateGrPerByte: Long) {}
 
-    // UTXOs / Coin Control
+    // Coins / Coin Control
+    fun onCoinsSourceFilterSelected(filter: CoinsSourceFilterUi) {}
     fun onToggleUtxoSelection(outpointKey: String) {}
     fun onSelectAllSpendable() {}
     fun onClearUtxoSelection() {}

@@ -15,6 +15,7 @@ import com.scruple.wallet.ui.coins.CoinsScreen
 import com.scruple.wallet.ui.coins.CoinsSegment
 import com.scruple.wallet.ui.coins.CoinsUiState
 import com.scruple.wallet.ui.coins.UtxoItemUi
+import com.scruple.wallet.ui.ecash.WalletLayerMode
 import com.scruple.wallet.ui.theme.ScrupleTheme
 import com.scruple.wallet.ui.theme.scrupleColors
 import com.scruple.wallet.ui.wallet.ActiveMinerBannerUi
@@ -145,6 +146,7 @@ class WalletAndCoinsScreenshotTest {
             blocksFoundSession = 2L,
         ),
         recentActivity = sampleActivityRows(),
+        layerMode = WalletLayerMode.ON_CHAIN,
     )
 
     @Test

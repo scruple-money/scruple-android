@@ -1,0 +1,1454 @@
+package com.scruple.wallet.ui.ecash
+
+import android.content.ClipboardManager
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountBalanceWallet
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.scruple.wallet.ecash.EcashConstants
+import com.scruple.wallet.ecash.EcashMeltSpeed
+import com.scruple.wallet.ui.components.MonoAddressRow
+import com.scruple.wallet.ui.components.QrCodeCard
+import com.scruple.wallet.ui.components.ScrupleCard
+import com.scruple.wallet.ui.components.ScrupleGlyphIcon
+import com.scruple.wallet.ui.components.SectionHeader
+import com.scruple.wallet.ui.components.SegmentedTabs
+import com.scruple.wallet.ui.components.StatusPill
+import com.scruple.wallet.ui.components.StatusTone
+import com.scruple.wallet.ui.components.formatGrainsCount
+import com.scruple.wallet.ui.components.formatGrainsToXsl
+import com.scruple.wallet.ui.components.resolveColor
+import com.scruple.wallet.ui.components.truncateMiddle
+import com.scruple.wallet.ui.theme.ScrupleColors
+import com.scruple.wallet.ui.theme.ScrupleRadius
+import com.scruple.wallet.ui.theme.ScrupleSpacing
+import com.scruple.wallet.ui.theme.ScrupleStroke
+import com.scruple.wallet.ui.theme.ScrupleTextStyles
+import com.scruple.wallet.ui.theme.scrupleColors
+import com.scruple.wallet.ui.theme.tabular
+import com.scruple.wallet.ui.wallet.networkLabelTone
+import kotlinx.coroutines.delay
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EcashActiveSheetHost(
+    state: EcashUiState,
+    actions: EcashActions,
+    modifier: Modifier = Modifier,
+) {
+    if (state.activeSheet != EcashSheetMode.NONE) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = actions::onDismissSheet,
+            sheetState = sheetState,
+            shape = RoundedCornerShape(topStart = ScrupleRadius.sheet, topEnd = ScrupleRadius.sheet),
+            containerColor = MaterialTheme.scrupleColors.surfaceElevated,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            modifier = modifier,
+        ) {
+            when (state.activeSheet) {
+                EcashSheetMode.JOIN_FEDERATION -> EcashAddMintSheetContent(
+                    networkLabel = state.networkLabel,
+                    form = state.joinForm,
+                    actions = actions,
+                    onClose = actions::onDismissSheet,
+                )
+                EcashSheetMode.SEND -> EcashSendSheetContent(
+                    networkLabel = state.networkLabel,
+                    mints = state.federations,
+                    form = state.sendForm,
+                    actions = actions,
+                    onClose = actions::onDismissSheet,
+                )
+                EcashSheetMode.RECEIVE -> EcashReceiveSheetContent(
+                    networkLabel = state.networkLabel,
+                    form = state.receiveForm,
+                    actions = actions,
+                    onClose = actions::onDismissSheet,
+                )
+                EcashSheetMode.MINT -> EcashDepositSheetContent(
+                    networkLabel = state.networkLabel,
+                    mints = state.federations,
+                    form = state.mintForm,
+                    actions = actions,
+                    onClose = actions::onDismissSheet,
+                )
+                EcashSheetMode.MELT -> EcashWithdrawSheetContent(
+                    networkLabel = state.networkLabel,
+                    mints = state.federations,
+                    form = state.meltForm,
+                    actions = actions,
+                    onClose = actions::onDismissSheet,
+                )
+                EcashSheetMode.FEDERATION_DETAIL -> {
+                    val mint = state.federations.firstOrNull { it.federationId == state.fedDetail.federationId }
+                        ?: state.activeFederation
+                    if (mint != null) {
+                        EcashMintDetailSheetContent(
+                            mint = mint,
+                            detail = state.fedDetail,
+                            actions = actions,
+                            onClose = actions::onDismissSheet,
+                        )
+                    }
+                }
+                EcashSheetMode.NONE -> Unit
+            }
+        }
+    }
+
+    state.removeFederationTarget?.let { target ->
+        RemoveMintConfirmDialog(
+            mint = target,
+            activeDepositCount = state.mintQuotes.count {
+                it.fedId == target.federationId && !it.isIssued && !it.state.equals("EXPIRED", true)
+            },
+            activeWithdrawalCount = state.melts.count {
+                it.fedId == target.federationId && !it.isTerminal
+            },
+            isBusy = state.isBusy,
+            onConfirm = actions::onConfirmRemoveFederation,
+            onDismiss = actions::onDismissRemoveFederation,
+        )
+    }
+}
+
+@Composable
+private fun SheetHeader(
+    title: String,
+    badge: String,
+    badgeTone: StatusTone,
+    onClose: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            StatusPill(text = badge, tone = badgeTone)
+        }
+        IconButton(onClick = onClose) {
+            Icon(
+                imageVector = Icons.Outlined.Close,
+                contentDescription = "Close",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MintChipPicker(
+    mints: List<EcashFederationItemUi>,
+    selectedMintId: String?,
+    onSelect: (String) -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    if (mints.size <= 1) return
+    Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+        Text(
+            text = "ECASH MINT",
+            style = ScrupleTextStyles.sectionEyebrow,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+        ) {
+            mints.forEach { mint ->
+                val selected = mint.federationId == (selectedMintId ?: mints.firstOrNull()?.federationId)
+                Surface(
+                    onClick = { onSelect(mint.federationId) },
+                    shape = RoundedCornerShape(ScrupleRadius.md),
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = ScrupleColors.BadgeTintAlpha)
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    },
+                    border = BorderStroke(
+                        if (selected) ScrupleStroke.focused else ScrupleStroke.hairline,
+                        if (selected) MaterialTheme.colorScheme.primary else semantic.hairline,
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = mint.displayName,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "℈${formatGrainsToXsl(mint.unspentGrains)} XSL",
+                            style = MaterialTheme.typography.labelSmall.tabular(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetErrorCard(message: String?) {
+    if (message.isNullOrBlank()) return
+    val tint = StatusTone.NEGATIVE.resolveColor()
+    ScrupleCard(
+        containerColor = tint.copy(alpha = ScrupleColors.BadgeTintAlpha),
+        borderColor = tint.copy(alpha = 0.35f),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = tint,
+        )
+    }
+}
+
+@Composable
+private fun EcashAddMintSheetContent(
+    networkLabel: String,
+    form: EcashJoinFormUiState,
+    actions: EcashActions,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = "Add eCash Mint",
+            badge = networkLabel,
+            badgeTone = networkLabelTone(networkLabel),
+            onClose = onClose,
+        )
+
+        Text(
+            text = "Enter the web address of an eCash mint to connect. Your wallet automatically verifies the mint's security before joining.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        val isMainnet = networkLabel.equals("MAINNET", ignoreCase = true)
+        OutlinedTextField(
+            value = form.urlsInput,
+            onValueChange = actions::onJoinUrlsChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Mint Address (URL)") },
+            placeholder = {
+                Text(if (isMainnet) EcashConstants.DEFAULT_MAINNET_MINT_URL else "https://mint.example.com")
+            },
+            supportingText = if (isMainnet) {
+                { Text("Default mint: ${EcashConstants.DEFAULT_MAINNET_MINT_URL}") }
+            } else {
+                null
+            },
+            textStyle = ScrupleTextStyles.monoData,
+            minLines = 2,
+            maxLines = 4,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+            trailingIcon = {
+                IconButton(
+                    onClick = {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                        if (!clip.isNullOrBlank()) actions.onJoinUrlsChanged(clip.trim())
+                    },
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ContentPaste,
+                        contentDescription = "Paste URL",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            },
+        )
+
+        OutlinedTextField(
+            value = form.softCapXslInput,
+            onValueChange = actions::onJoinSoftCapChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Balance Limit (XSL)") },
+            placeholder = { Text("100") },
+            supportingText = { Text("Recommended spending limit for this mint (default 100 XSL).") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            singleLine = true,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+        )
+
+        ScrupleCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Restore previous balance",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Check if you already have eCash on this mint from your backup phrase.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = form.restoreFromSeed,
+                    onCheckedChange = actions::onJoinRestoreToggled,
+                )
+            }
+        }
+
+        SheetErrorCard(form.errorMessage)
+
+        Button(
+            onClick = actions::onJoinFederationSubmit,
+            enabled = form.urlsInput.isNotBlank() && !form.isWorking,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+        ) {
+            if (form.isWorking) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.size(8.dp))
+                Text(if (form.restoreFromSeed) "Connecting & Restoring…" else "Connecting…")
+            } else {
+                Text(
+                    text = if (form.restoreFromSeed) "Connect & Restore" else "Connect Mint",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashSendSheetContent(
+    networkLabel: String,
+    mints: List<EcashFederationItemUi>,
+    form: EcashSendFormUiState,
+    actions: EcashActions,
+    onClose: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    val selectedMint = mints.firstOrNull { it.federationId == form.selectedFedId } ?: mints.firstOrNull()
+    var copied by remember(form.generatedToken) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = "Send eCash",
+            badge = networkLabel,
+            badgeTone = networkLabelTone(networkLabel),
+            onClose = onClose,
+        )
+
+        if (!form.generatedToken.isNullOrBlank()) {
+            StatusPill(
+                text = "Payment ready to share",
+                tone = StatusTone.POSITIVE,
+                leadingDot = true,
+            )
+
+            QrCodeCard(
+                content = form.generatedToken,
+                qrSize = 216.dp,
+                caption = "Have the recipient scan this QR code or paste the code below",
+            )
+
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InfoRow("Amount", "℈${formatGrainsToXsl(form.generatedAmountGrains)} XSL")
+                    if (form.generatedFeeGrains > 0L) {
+                        InfoRow("Fee", "${formatGrainsCount(form.generatedFeeGrains)} gr")
+                    }
+                    InfoRow("Remaining Balance", "℈${formatGrainsToXsl(form.generatedChangeGrains)} XSL")
+                    HorizontalDivider(color = semantic.hairline)
+                    Text(
+                        text = form.generatedToken,
+                        style = ScrupleTextStyles.monoData,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+            ) {
+                Button(
+                    onClick = {
+                        actions.onSendCopyToken(form.generatedToken)
+                        copied = true
+                    },
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                ) {
+                    Icon(
+                        imageVector = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(if (copied) "Copied" else "Copy Code")
+                }
+
+                OutlinedButton(
+                    onClick = { actions.onSendShareToken(form.generatedToken) },
+                    shape = CircleShape,
+                    border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Share")
+                }
+            }
+
+            TextButton(
+                onClick = actions::onSendReset,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Send Another Payment")
+            }
+            return@Column
+        }
+
+        MintChipPicker(
+            mints = mints,
+            selectedMintId = selectedMint?.federationId,
+            onSelect = actions::onSendFedSelected,
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "AMOUNT (XSL)",
+                    style = ScrupleTextStyles.sectionEyebrow,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (selectedMint != null) {
+                    Text(
+                        text = "Available: ℈${formatGrainsToXsl(selectedMint.unspentGrains)} XSL",
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = form.amountInput,
+                onValueChange = actions::onSendAmountChanged,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = MaterialTheme.typography.headlineSmall.tabular(),
+                placeholder = { Text("0.001") },
+                leadingIcon = {
+                    ScrupleGlyphIcon(size = 20.dp, tint = MaterialTheme.colorScheme.primary)
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+            )
+        }
+
+        OutlinedTextField(
+            value = form.memoInput,
+            onValueChange = actions::onSendMemoChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Note (optional)") },
+            placeholder = { Text("e.g. coffee, lunch") },
+            singleLine = true,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+        )
+
+        if (selectedMint != null && selectedMint.swapFeeGrains > 0L) {
+            Text(
+                text = "Small mint fee: ${formatGrainsCount(selectedMint.swapFeeGrains)} grain(s)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        SheetErrorCard(form.errorMessage)
+
+        Button(
+            onClick = actions::onSendSubmit,
+            enabled = selectedMint != null && form.amountInput.isNotBlank() && !form.isProving,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+        ) {
+            if (form.isProving) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Preparing Payment…")
+            } else {
+                Text(
+                    text = "Create Payment Code",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashReceiveSheetContent(
+    networkLabel: String,
+    form: EcashReceiveFormUiState,
+    actions: EcashActions,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    val semantic = MaterialTheme.scrupleColors
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = "Receive eCash",
+            badge = networkLabel,
+            badgeTone = networkLabelTone(networkLabel),
+            onClose = onClose,
+        )
+
+        Text(
+            text = "Paste or scan an eCash payment code to add it directly to your balance.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        OutlinedTextField(
+            value = form.tokenInput,
+            onValueChange = actions::onReceiveTokenChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("eCash Payment Code") },
+            placeholder = { Text("Paste code here…") },
+            textStyle = ScrupleTextStyles.monoData,
+            minLines = 3,
+            maxLines = 5,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+            trailingIcon = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                            if (!clip.isNullOrBlank()) actions.onReceiveTokenChanged(clip.trim())
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentPaste,
+                            contentDescription = "Paste code",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = actions::onReceiveScanQr) {
+                        Icon(
+                            imageVector = Icons.Outlined.QrCodeScanner,
+                            contentDescription = "Scan QR",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            },
+        )
+
+        val preview = form.preview
+        if (preview != null) {
+            ScrupleCard(
+                containerColor = semantic.positive.copy(alpha = 0.08f),
+                borderColor = semantic.positive.copy(alpha = 0.35f),
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusPill(
+                        text = "Valid eCash payment",
+                        tone = StatusTone.POSITIVE,
+                        leadingDot = true,
+                    )
+                    InfoRow("Amount", "℈${formatGrainsToXsl(preview.totalAmountGrains)} XSL")
+                    if (preview.gatewayUrl.isNotBlank()) {
+                        val host = preview.gatewayUrl
+                            .removePrefix("https://")
+                            .removePrefix("http://")
+                            .substringBefore('/')
+                        InfoRow("Mint", host)
+                    }
+                    if (preview.memo.isNotBlank()) {
+                        InfoRow("Note", preview.memo)
+                    }
+                }
+            }
+        } else if (!form.previewError.isNullOrBlank() && form.tokenInput.isNotBlank()) {
+            StatusPill(
+                text = "Invalid eCash payment code",
+                tone = StatusTone.NEGATIVE,
+                leadingDot = true,
+            )
+        }
+
+        SheetErrorCard(form.errorMessage)
+
+        Button(
+            onClick = actions::onReceiveClaimSubmit,
+            enabled = form.tokenInput.isNotBlank() && form.previewError == null && !form.isSwapping,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+        ) {
+            if (form.isSwapping) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Adding to Balance…")
+            } else {
+                Text(
+                    text = "Claim eCash",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashDepositSheetContent(
+    networkLabel: String,
+    mints: List<EcashFederationItemUi>,
+    form: EcashMintFormUiState,
+    actions: EcashActions,
+    onClose: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    val selectedMint = mints.firstOrNull { it.federationId == form.selectedFedId } ?: mints.firstOrNull()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = "Deposit to eCash",
+            badge = networkLabel,
+            badgeTone = networkLabelTone(networkLabel),
+            onClose = onClose,
+        )
+
+        val quote = form.activeQuote
+        if (quote != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "℈${formatGrainsToXsl(quote.amountGrains)} XSL",
+                    style = MaterialTheme.typography.titleMedium.tabular(),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                StatusPill(text = quote.displayStatus, tone = quote.tone, leadingDot = true)
+            }
+
+            QrCodeCard(
+                content = quote.address,
+                qrSize = 196.dp,
+                caption = "Send ℈${formatGrainsToXsl(quote.amountGrains)} XSL to this deposit address",
+            )
+
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                MonoAddressRow(
+                    address = quote.address,
+                    badgeText = "Deposit",
+                    badgeTone = StatusTone.INFO,
+                    truncateKeep = null,
+                    showCopyButton = true,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                InfoRow("Confirmations", "${quote.confirmations} of ${quote.requiredConfirmations}")
+            }
+
+            SheetErrorCard(form.errorMessage)
+
+            if (!quote.isIssued && !quote.isPaid) {
+                Button(
+                    onClick = { actions.onMintPayFromOnChain(quote.address, quote.amountGrains) },
+                    enabled = !form.isWorking,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.AccountBalanceWallet,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Pay from On-Chain Wallet")
+                }
+            }
+
+            if (quote.isPaid) {
+                Button(
+                    onClick = { actions.onMintClaimQuote(quote.fedId, quote.quoteId) },
+                    enabled = !form.isWorking,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                ) {
+                    if (form.isWorking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Adding eCash…")
+                    } else {
+                        Text("Add to eCash Balance")
+                    }
+                }
+            }
+
+            if (!quote.isIssued) {
+                OutlinedButton(
+                    onClick = { actions.onMintPollQuote(quote.fedId, quote.quoteId) },
+                    enabled = !form.isWorking,
+                    shape = CircleShape,
+                    border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Check Deposit Status")
+                }
+            }
+            return@Column
+        }
+
+        MintChipPicker(
+            mints = mints,
+            selectedMintId = selectedMint?.federationId,
+            onSelect = actions::onMintFedSelected,
+        )
+
+        OutlinedTextField(
+            value = form.amountInput,
+            onValueChange = actions::onMintAmountChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Deposit Amount (XSL)") },
+            placeholder = { Text("0.01") },
+            leadingIcon = {
+                ScrupleGlyphIcon(size = 20.dp, tint = MaterialTheme.colorScheme.primary)
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            singleLine = true,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+        )
+
+        if (selectedMint != null) {
+            val remainingCap = (selectedMint.softBalanceCapGrains - selectedMint.unspentGrains).coerceAtLeast(0L)
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                InfoRow("Minimum", "℈${formatGrainsToXsl(selectedMint.minMintGrains)} XSL")
+                InfoRow("Remaining Limit", "℈${formatGrainsToXsl(remainingCap)} XSL")
+                InfoRow("Confirmations Needed", "${selectedMint.standardConfirmations} blocks")
+            }
+        }
+
+        SheetErrorCard(form.errorMessage)
+
+        Button(
+            onClick = actions::onMintCreateQuote,
+            enabled = selectedMint != null && form.amountInput.isNotBlank() && !form.isWorking,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+        ) {
+            if (form.isWorking) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Creating Deposit…")
+            } else {
+                Text(
+                    text = "Continue",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashWithdrawSheetContent(
+    networkLabel: String,
+    mints: List<EcashFederationItemUi>,
+    form: EcashMeltFormUiState,
+    actions: EcashActions,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    val semantic = MaterialTheme.scrupleColors
+    val selectedMint = mints.firstOrNull { it.federationId == form.selectedFedId } ?: mints.firstOrNull()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = "Withdraw to On-Chain",
+            badge = networkLabel,
+            badgeTone = networkLabelTone(networkLabel),
+            onClose = onClose,
+        )
+
+        val activeWithdrawal = form.activeMelt
+        if (activeWithdrawal != null) {
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Withdrawal",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        StatusPill(text = activeWithdrawal.displayStatus, tone = activeWithdrawal.tone, leadingDot = true)
+                    }
+                    InfoRow("Amount", "℈${formatGrainsToXsl(activeWithdrawal.amountGrains)} XSL")
+                    InfoRow("Network Fee Reserve", "℈${formatGrainsToXsl(activeWithdrawal.feeReserveGrains)} XSL")
+                    if (activeWithdrawal.pendingChangeGrains > 0L && !activeWithdrawal.isTerminal) {
+                        InfoRow("Returning Change", "+℈${formatGrainsToXsl(activeWithdrawal.pendingChangeGrains)} XSL")
+                    }
+                    InfoRow("Destination", truncateMiddle(activeWithdrawal.targetAddress, 10))
+                }
+            }
+
+            Text(
+                text = "Your remaining change stays safely in your pending eCash balance and becomes spendable again as soon as this withdrawal confirms.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            SheetErrorCard(form.errorMessage)
+
+            if (!activeWithdrawal.isTerminal) {
+                Button(
+                    onClick = { actions.onMeltPollStatus(activeWithdrawal.fedId, activeWithdrawal.quoteId) },
+                    enabled = !form.isProving,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Check Status")
+                }
+            }
+            return@Column
+        }
+
+        MintChipPicker(
+            mints = mints,
+            selectedMintId = selectedMint?.federationId,
+            onSelect = actions::onMeltFedSelected,
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "DESTINATION ADDRESS",
+                    style = ScrupleTextStyles.sectionEyebrow,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(
+                    onClick = actions::onMeltUseOwnAddress,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                ) {
+                    Text("Use My Address", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            OutlinedTextField(
+                value = form.addressInput,
+                onValueChange = actions::onMeltAddressChanged,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = ScrupleTextStyles.monoData,
+                placeholder = { Text("Paste or scan Scruple address") },
+                singleLine = true,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                if (!clip.isNullOrBlank()) actions.onMeltAddressChanged(clip.trim())
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentPaste,
+                                contentDescription = "Paste address",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        IconButton(onClick = actions::onMeltScanQr) {
+                            Icon(
+                                imageVector = Icons.Outlined.QrCodeScanner,
+                                contentDescription = "Scan QR",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                },
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "AMOUNT (XSL)",
+                    style = ScrupleTextStyles.sectionEyebrow,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (selectedMint != null) {
+                    Text(
+                        text = "Available: ℈${formatGrainsToXsl(selectedMint.unspentGrains)} XSL",
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = form.amountInput,
+                onValueChange = actions::onMeltAmountChanged,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = MaterialTheme.typography.headlineSmall.tabular(),
+                placeholder = { Text("0.005") },
+                leadingIcon = {
+                    ScrupleGlyphIcon(size = 20.dp, tint = MaterialTheme.colorScheme.primary)
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+            Text(
+                text = "SPEED",
+                style = ScrupleTextStyles.sectionEyebrow,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            SegmentedTabs(
+                options = listOf("Standard (Lower Fee)", "Fast"),
+                selectedIndex = if (form.speed == EcashMeltSpeed.BATCHED) 0 else 1,
+                onSelect = { idx ->
+                    actions.onMeltSpeedChanged(
+                        if (idx == 0) EcashMeltSpeed.BATCHED else EcashMeltSpeed.IMMEDIATE,
+                    )
+                },
+            )
+        }
+
+        if (selectedMint != null) {
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                InfoRow("Minimum Withdrawal", "℈${formatGrainsToXsl(EcashConstants.DUST_FLOOR_GRAINS)} XSL")
+                InfoRow("Est. Network Fee", "℈${formatGrainsToXsl(selectedMint.minMeltFeeReserveGrains)} XSL")
+            }
+        }
+
+        SheetErrorCard(form.errorMessage)
+
+        Button(
+            onClick = actions::onMeltSubmit,
+            enabled = selectedMint != null && form.addressInput.isNotBlank() && form.amountInput.isNotBlank() && !form.isProving,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+        ) {
+            if (form.isProving) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Starting Withdrawal…")
+            } else {
+                Text(
+                    text = "Withdraw to On-Chain",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashMintDetailSheetContent(
+    mint: EcashFederationItemUi,
+    detail: EcashFedDetailUiState,
+    actions: EcashActions,
+    onClose: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = mint.displayName,
+            badge = mint.displayStatus,
+            badgeTone = if (mint.isMigrating) StatusTone.NEGATIVE else StatusTone.POSITIVE,
+            onClose = onClose,
+        )
+
+        ScrupleCard(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            borderColor = semantic.hairline,
+            contentPadding = PaddingValues(14.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                InfoRow("Available Balance", "℈${formatGrainsToXsl(mint.unspentGrains)} XSL")
+                if (mint.pendingChangeGrains > 0L) {
+                    InfoRow("Pending Change", "+℈${formatGrainsToXsl(mint.pendingChangeGrains)} XSL")
+                }
+                InfoRow("Security", mint.quorumLabel)
+                InfoRow("Balance Limit", "℈${formatGrainsToXsl(mint.softBalanceCapGrains)} XSL")
+                if (mint.swapFeeGrains > 0L) {
+                    InfoRow("Send Fee", "${formatGrainsCount(mint.swapFeeGrains)} gr")
+                }
+                InfoRow("Min Withdrawal Fee", "℈${formatGrainsToXsl(mint.minMeltFeeReserveGrains)} XSL")
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+            SectionHeader(title = "Servers (${mint.guardianUrls.size})")
+            ScrupleCard(contentPadding = PaddingValues(12.dp)) {
+                mint.guardianUrls.forEachIndexed { idx, url ->
+                    Text(
+                        text = url,
+                        style = ScrupleTextStyles.monoData,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (idx < mint.guardianUrls.lastIndex) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                }
+            }
+        }
+
+        if (mint.retiredUnspentNoteCount > 0) {
+            ScrupleCard(
+                containerColor = semantic.warning.copy(alpha = 0.08f),
+                borderColor = semantic.warning.copy(alpha = 0.35f),
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "${mint.retiredUnspentNoteCount} older coin(s) need a quick upgrade",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = semantic.warning,
+                    )
+                    Text(
+                        text = "Upgrade these coins so they stay spendable on this mint.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = actions::onFedDetailMigrateRetiredNotes,
+                        enabled = !detail.isWorking,
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Upgrade Coins")
+                    }
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = detail.softCapXslInput,
+            onValueChange = actions::onFedDetailSoftCapChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Balance Limit (XSL)") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            singleLine = true,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+            trailingIcon = {
+                TextButton(
+                    onClick = actions::onFedDetailSaveSoftCap,
+                    enabled = !detail.isWorking,
+                ) {
+                    Text("Save")
+                }
+            },
+        )
+
+        OutlinedButton(
+            onClick = actions::onFedDetailRestoreFromSeed,
+            enabled = !detail.isWorking,
+            shape = CircleShape,
+            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+        ) {
+            Text("Recover Balance from Backup Phrase")
+        }
+
+        if (!detail.statusMessage.isNullOrBlank()) {
+            StatusPill(text = detail.statusMessage, tone = StatusTone.POSITIVE, leadingDot = true)
+        }
+        SheetErrorCard(detail.errorMessage)
+
+        Button(
+            onClick = { actions.onSyncFederation(mint.federationId) },
+            enabled = !detail.isWorking,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+        ) {
+            if (detail.isWorking) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Refreshing…")
+            } else {
+                Text("Refresh Mint")
+            }
+        }
+
+        HorizontalDivider(color = semantic.hairline)
+
+        OutlinedButton(
+            onClick = { actions.onRequestRemoveFederation(mint.federationId) },
+            enabled = !detail.isWorking,
+            shape = CircleShape,
+            border = BorderStroke(ScrupleStroke.hairline, semantic.negative.copy(alpha = 0.6f)),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = semantic.negative,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.DeleteOutline,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.size(6.dp))
+            Text("Remove Mint")
+        }
+    }
+}
+
+@Composable
+private fun RemoveMintConfirmDialog(
+    mint: EcashFederationItemUi,
+    activeDepositCount: Int,
+    activeWithdrawalCount: Int,
+    isBusy: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    val hasUnspent = mint.unspentGrains > 0L
+    val hasPending = mint.pendingChangeGrains > 0L ||
+        mint.pendingWithdrawalGrains > 0L ||
+        mint.pendingMeltGrains > 0L ||
+        activeDepositCount > 0 ||
+        activeWithdrawalCount > 0
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Remove '${mint.displayName}'?") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+            ) {
+                if (hasUnspent || hasPending) {
+                    ScrupleCard(
+                        containerColor = semantic.dangerContainer,
+                        borderColor = semantic.negative.copy(alpha = 0.4f),
+                        contentPadding = PaddingValues(12.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (hasUnspent) {
+                                Text(
+                                    text = "Available balance: ℈${formatGrainsToXsl(mint.unspentGrains)} XSL",
+                                    style = MaterialTheme.typography.bodySmall.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                    color = semantic.negative,
+                                )
+                            }
+                            if (mint.pendingChangeGrains > 0L) {
+                                Text(
+                                    text = "Pending change: +℈${formatGrainsToXsl(mint.pendingChangeGrains)} XSL",
+                                    style = MaterialTheme.typography.bodySmall.tabular(),
+                                    color = semantic.negative,
+                                )
+                            }
+                            if (mint.pendingWithdrawalGrains > 0L || activeWithdrawalCount > 0) {
+                                val count = activeWithdrawalCount.coerceAtLeast(1)
+                                Text(
+                                    text = "$count pending withdrawal${if (count == 1) "" else "s"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = semantic.negative,
+                                )
+                            }
+                            if (activeDepositCount > 0) {
+                                Text(
+                                    text = "$activeDepositCount pending deposit${if (activeDepositCount == 1) "" else "s"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = semantic.negative,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Removing this mint clears its local balance and pending transfers from this device. If the mint is still online later, you can reconnect it and recover unspent eCash from your 24-word backup phrase.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = "Remove this mint and its local history from this app? You can reconnect it anytime.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = !isBusy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = semantic.negative,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) {
+                Text("Remove Mint")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isBusy) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = ScrupleTextStyles.monoData,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}

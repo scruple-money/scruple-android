@@ -71,6 +71,7 @@ import java.util.Arrays
  * live mempool fee presets, and double-spend alerts exposed by [WalletRepository].
  */
 data class WalletRepoState(
+    val isInitialized: Boolean = false,
     val wallets: List<WalletFileInfo> = emptyList(),
     val activeWalletName: String? = null,
     val isLocked: Boolean = true,
@@ -192,6 +193,7 @@ class WalletRepository(
         if (target == null) {
             clearSessionLocked()
             _state.value = WalletRepoState(
+                isInitialized = true,
                 wallets = wallets,
                 activeNetwork = network,
                 coinbaseMaturity = maturity,
@@ -222,6 +224,7 @@ class WalletRepository(
         // Wallet is encrypted (or failed unencrypted auto-open): wait for user passphrase.
         clearSessionLocked()
         _state.value = WalletRepoState(
+            isInitialized = true,
             wallets = wallets,
             activeWalletName = target.name,
             isLocked = true,
@@ -468,6 +471,9 @@ class WalletRepository(
         }
     }
 
+    /** Return the unlocked wallet's passphrase (if encrypted) for co-encrypting companion eCash storage. */
+    fun currentSessionPassphraseOrNull(): String? = unlockedSession?.passphraseOrNull()
+
     /** Lock the active wallet and zeroize in-memory passphrase characters. */
     suspend fun lockWallet() = mutex.withLock {
         explicitlyLockedByUser = true
@@ -479,6 +485,7 @@ class WalletRepository(
         mempoolTxCache.clear()
         val network = resolveActiveNetwork()
         _state.value = WalletRepoState(
+            isInitialized = true,
             wallets = wallets,
             activeWalletName = activeName,
             isLocked = true,
@@ -531,6 +538,7 @@ class WalletRepository(
                 settingsRepository.setActiveWalletFilename(fallback?.name)
                 val network = resolveActiveNetwork()
                 _state.value = WalletRepoState(
+                    isInitialized = true,
                     wallets = wallets,
                     activeWalletName = fallback?.name,
                     isLocked = true,
@@ -602,13 +610,28 @@ class WalletRepository(
                     limit = historyLimit,
                     offset = 0,
                 )
-                historyRes.getOrElse {
+                val baseHistory = historyRes.getOrElse {
                     fallbackMempoolHistoryFromGetTx(
                         rpc = rpc,
                         mempool = mempool,
                         wallet = rescan.wallet,
                         utxoMap = utxoMap,
                     )
+                }
+                // Supplement any live mempool transactions missed by `address_history` (e.g., non-txindex nodes).
+                val seenTxids = baseHistory.map { it.txid.lowercase() }.toHashSet()
+                val missingMempoolTxs = mempool?.txs.orEmpty()
+                    .filter { it.txid.trim().lowercase() !in seenTxids }
+                if (historyRes.isSuccess && missingMempoolTxs.isNotEmpty()) {
+                    val supplemented = fallbackMempoolHistoryFromGetTx(
+                        rpc = rpc,
+                        mempool = mempool!!.copy(txs = missingMempoolTxs),
+                        wallet = rescan.wallet,
+                        utxoMap = utxoMap,
+                    )
+                    if (supplemented.isNotEmpty()) supplemented + baseHistory else baseHistory
+                } else {
+                    baseHistory
                 }
             } else {
                 emptyList()
@@ -2047,6 +2070,7 @@ class WalletRepository(
             usedHashes = knownUsedHashes,
         )
         return WalletRepoState(
+            isInitialized = true,
             wallets = wallets,
             activeWalletName = session.name,
             isLocked = false,
@@ -2274,13 +2298,19 @@ class WalletRepository(
         for (entry in history) {
             if (entry.blockHeight != null) continue
             val walletInputs = entry.walletInputs.map { it.outpoint.toCore() }
-            val walletOutTotal = entry.walletOutputs.fold(0L) { acc, o ->
+            val outputsSum = entry.walletOutputs.fold(0L) { acc, o ->
                 FeeEstimator.saturatingAddU64(acc, o.amount)
+            }
+            val directionLower = entry.direction.lowercase()
+            val walletOutTotal = if (outputsSum == 0L && directionLower == "received" && entry.amount > 0L) {
+                entry.amount
+            } else {
+                outputsSum
             }
             out.add(
                 UnconfirmedTxInfo(
                     txidHex = entry.txid.lowercase(),
-                    direction = entry.direction.lowercase(),
+                    direction = directionLower,
                     walletInputs = walletInputs,
                     walletOutputTotal = walletOutTotal,
                 ),
