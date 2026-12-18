@@ -12,9 +12,28 @@ use scruple_cash_core::{
     MintQuoteState, Network, TokenV1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
-    FederationBalance, MeltSubmission, RestoreSummary, SendResult, Wallet, WalletNoteState,
-    WalletStore,
+    FederationBalance, MeltSubmission, RestoreSummary, SendResult, Wallet, WalletError,
+    WalletNoteState, WalletStore,
 };
+
+fn format_wallet_error(err: &WalletError) -> String {
+    match err {
+        WalletError::Api {
+            status: 401,
+            code: 1007,
+            ..
+        } => "Deposit claim authorization failed (HTTP 401, code 1007): missing or invalid claim signature, or this deposit belongs to a different wallet or recovery phrase.".to_string(),
+        WalletError::InvalidResponse(msg) if msg.contains("has no bound claim_pubkey") => {
+            "This pending deposit was created before the mint security upgrade and cannot be claimed automatically. Contact the mint operator for recovery.".to_string()
+        }
+        WalletError::InvalidArgument(msg)
+            if msg.contains("does not own the SQIsign claim_pubkey") =>
+        {
+            "This wallet's recovery phrase does not own this deposit quote, so it cannot be claimed here.".to_string()
+        }
+        _ => err.to_string(),
+    }
+}
 
 struct ActiveEcashSession {
     wallet_dir: PathBuf,
@@ -456,12 +475,18 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
     // Newest notes first
     notes.reverse();
 
-    let mut pending_mint_quotes: Vec<MintQuoteDto> = data
-        .pending_mint_quotes
-        .values()
+    let mut pending_mint_records: Vec<_> = data.pending_mint_quotes.values().collect();
+    pending_mint_records.sort_by(|a, b| {
+        b.quote
+            .expiry_unix
+            .cmp(&a.quote.expiry_unix)
+            .then_with(|| b.claim_key_index.cmp(&a.claim_key_index))
+            .then_with(|| b.quote.quote_id.cmp(&a.quote.quote_id))
+    });
+    let pending_mint_quotes: Vec<MintQuoteDto> = pending_mint_records
+        .into_iter()
         .map(|rec| mint_quote_to_dto(hex::encode(rec.fed_id), &rec.quote))
         .collect();
-    pending_mint_quotes.reverse();
 
     let mut pending_melts: Vec<PendingMeltDto> = data
         .pending_melts
@@ -782,7 +807,8 @@ fn remove_federation_in_wallet(
     let removed_receives = receives_before - data.pending_receives.len();
 
     // Note: intentionally preserve `data.counters` (monotonic HD derivation counters per
-    // (fed_id, tree_id)) so re-joining the same mint later never reuses HD counters.
+    // (fed_id, tree_id)) and `data.mint_claim_counters` (monotonic per-federation SQIsign
+    // mint claim key counters) so re-joining the same mint later never reuses derived keys.
 
     if !removed_fed
         && removed_notes == 0
@@ -947,7 +973,7 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeMintQuote
         with_active_wallet(|w| {
             let quote = rt
                 .block_on(w.mint_quote(&fed_id, amount_grains as u64))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format_wallet_error(&e))?;
             Ok(MintQuoteResultDto {
                 quote: mint_quote_to_dto(hex::encode(fed_id), &quote),
                 snapshot: build_snapshot(w),
@@ -979,7 +1005,7 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativePollMintQ
         with_active_wallet(|w| {
             let quote = rt
                 .block_on(w.poll_mint_quote(&fed_id, &qid))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format_wallet_error(&e))?;
             Ok(MintQuoteResultDto {
                 quote: mint_quote_to_dto(hex::encode(fed_id), &quote),
                 snapshot: build_snapshot(w),
@@ -1011,7 +1037,7 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeMintClaim
         with_active_wallet(|w| {
             let (note, _resp) = rt
                 .block_on(w.mint(&fed_id, &qid))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format_wallet_error(&e))?;
             Ok(MintClaimResultDto {
                 fed_id: hex::encode(note.fed_id),
                 quote_id: qid,
@@ -1395,9 +1421,10 @@ mod tests {
             data.federations
                 .insert(fed_b_hex.clone(), dummy_fed_record(fed_b, "https://b.mint"));
 
-            // Advance HD counter for fed_a to verify monotonicity is preserved after removal
+            // Advance HD counter and mint claim counter for fed_a to verify monotonicity is preserved after removal
             assert_eq!(data.counters.allocate_next(&fed_a, 0).unwrap(), 0);
             assert_eq!(data.counters.allocate_next(&fed_a, 0).unwrap(), 1);
+            data.mint_claim_counters.insert(fed_a_hex.clone(), 7);
 
             // Unspent + pending melt notes on fed_a, and unspent note on fed_b
             data.notes.push(WalletNote {
@@ -1461,10 +1488,12 @@ mod tests {
                         expiry_unix: 2_000_000_000,
                         monitor_until_unix: 2_000_086_400,
                         l1_txid: None,
+                        claim_pubkey: None,
                         guardian_sigs: vec![],
                         additional_quote_ids: vec![],
                     },
                     allocated_counter: Some((0, 2)),
+                    claim_key_index: None,
                 },
             );
 
@@ -1582,10 +1611,165 @@ mod tests {
         assert!(reopened.data().pending_sends.is_empty());
         assert_eq!(reopened.data().pending_receives.len(), 1);
         assert_eq!(reopened.data().counters.peek(&fed_a, 0), 2);
+        assert_eq!(
+            reopened.data().mint_claim_counters.get(&fed_a_hex).copied(),
+            Some(7)
+        );
 
         // Removing again returns an error
         assert!(remove_federation_in_wallet(&mut wallet, fed_a).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_snapshot_sorts_pending_mint_quotes_newest_first_with_random_ids() {
+        let unique = format!(
+            "scruple-ecash-quote-sort-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let (mut wallet, _mnemonic) = Wallet::init(&dir, Network::Testnet, None, None).unwrap();
+        let fed_id: Hash32 = [0x33u8; 32];
+        let fed_hex = hex::encode(fed_id);
+
+        let make_rec = |quote_id: &str, expiry_unix: u64, claim_key_index: Option<u32>| {
+            PendingMintQuoteRecord {
+                fed_id,
+                quote: MintQuote {
+                    quote_id: quote_id.into(),
+                    address: "txsl1qtest".into(),
+                    amount_grains: 50_000,
+                    credited_grains: 0,
+                    confirmations: 0,
+                    required_confirmations: 6,
+                    state: MintQuoteState::Unpaid,
+                    expiry_unix,
+                    monitor_until_unix: expiry_unix + 86_400,
+                    l1_txid: None,
+                    claim_pubkey: Some([0x11u8; 83]),
+                    guardian_sigs: vec![],
+                    additional_quote_ids: vec![],
+                },
+                allocated_counter: None,
+                claim_key_index,
+            }
+        };
+
+        {
+            let data = wallet.data_mut();
+            data.federations
+                .insert(fed_hex, dummy_fed_record(fed_id, "https://a.mint"));
+            // Lexicographical quote_id order deliberately disagrees with chronological order.
+            data.pending_mint_quotes.insert(
+                "mq_ffffffffffffffffffffffffffffffff".into(),
+                make_rec(
+                    "mq_ffffffffffffffffffffffffffffffff",
+                    1_700_000_100,
+                    Some(0),
+                ),
+            );
+            data.pending_mint_quotes.insert(
+                "mq_00000000000000000000000000000001".into(),
+                make_rec(
+                    "mq_00000000000000000000000000000001",
+                    1_700_000_300,
+                    Some(2),
+                ),
+            );
+            data.pending_mint_quotes.insert(
+                "mq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                make_rec(
+                    "mq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    1_700_000_300,
+                    Some(1),
+                ),
+            );
+            data.pending_mint_quotes.insert(
+                "mq_55555555555555555555555555555555".into(),
+                make_rec("mq_55555555555555555555555555555555", 1_700_000_200, None),
+            );
+        }
+
+        let snap = build_snapshot(&wallet);
+        let ids: Vec<&str> = snap
+            .pending_mint_quotes
+            .iter()
+            .map(|q| q.quote_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "mq_00000000000000000000000000000001", // expiry 300, claim_key_index 2
+                "mq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // expiry 300, claim_key_index 1
+                "mq_55555555555555555555555555555555", // expiry 200, legacy None
+                "mq_ffffffffffffffffffffffffffffffff", // expiry 100, claim_key_index 0
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_wallet_error_maps_mint_auth_and_legacy_quote_errors_cleanly() {
+        let auth_err = WalletError::Api {
+            status: 401,
+            code: 1007,
+            detail: "MINT_AUTH_FAILED: invalid claim signature".into(),
+        };
+        let auth_msg = format_wallet_error(&auth_err);
+        assert!(auth_msg.contains("401") && auth_msg.contains("1007"));
+        assert!(auth_msg.contains("missing or invalid claim signature"));
+        assert!(auth_msg.contains("different wallet or recovery phrase"));
+
+        // Non-1007 HTTP 401 (e.g., generic unauthorized code 1000) must NOT be misclassified
+        // as MINT_AUTH_FAILED.
+        let other_401 = WalletError::Api {
+            status: 401,
+            code: 1000,
+            detail: "unauthorized".into(),
+        };
+        let other_401_msg = format_wallet_error(&other_401);
+        assert_eq!(other_401_msg, other_401.to_string());
+        assert!(!other_401_msg.contains("Deposit claim authorization failed"));
+
+        let non_401_1007 = WalletError::Api {
+            status: 400,
+            code: 1007,
+            detail: "bad request".into(),
+        };
+        assert_eq!(format_wallet_error(&non_401_1007), non_401_1007.to_string());
+
+        let legacy_err = WalletError::InvalidResponse(
+            "mint quote mq_legacy has no bound claim_pubkey and cannot be minted".into(),
+        );
+        let legacy_msg = format_wallet_error(&legacy_err);
+        assert!(legacy_msg.contains("before the mint security upgrade"));
+        assert!(legacy_msg.contains("mint operator"));
+
+        let other_invalid_resp = WalletError::InvalidResponse("unexpected gateway payload".into());
+        assert_eq!(
+            format_wallet_error(&other_invalid_resp),
+            other_invalid_resp.to_string()
+        );
+
+        let owner_err = WalletError::InvalidArgument(
+            "wallet does not own the SQIsign claim_pubkey bound to mint quote mq_other".into(),
+        );
+        let owner_msg = format_wallet_error(&owner_err);
+        assert!(owner_msg.contains("does not own this deposit quote"));
+
+        let other_invalid_arg = WalletError::InvalidArgument("mint amount below dust floor".into());
+        assert_eq!(
+            format_wallet_error(&other_invalid_arg),
+            other_invalid_arg.to_string()
+        );
+
+        let other_err = WalletError::Timeout("timed out".into());
+        assert_eq!(format_wallet_error(&other_err), other_err.to_string());
     }
 }
