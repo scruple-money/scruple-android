@@ -3,6 +3,7 @@ package com.scruple.wallet.network.node
 import com.scruple.wallet.network.dto.AddPeerResultDto
 import com.scruple.wallet.network.dto.ChainInfoDto
 import com.scruple.wallet.network.dto.RpcException
+import com.scruple.wallet.network.rpc.ElectrumRpcClient
 import com.scruple.wallet.network.rpc.RpcAuthMode
 import com.scruple.wallet.network.rpc.RpcEndpointConfig
 import com.scruple.wallet.network.rpc.ScrupleRpcApi
@@ -30,17 +31,30 @@ import kotlinx.coroutines.sync.withLock
 class NodeManager(
     private val store: NodeProfileStore = InMemoryNodeProfileStore(),
     private val clientFactory: (NodeProfile) -> ScrupleRpcApi = { profile ->
-        ScrupleRpcClient(profile.toEndpointConfig())
+        if (profile.isElectrum) {
+            ElectrumRpcClient(profile.toEndpointConfig())
+        } else {
+            ScrupleRpcClient(profile.toEndpointConfig())
+        }
     },
     private val embeddedNodeController: EmbeddedNodeController? = null,
     private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
-    private val recentBlocksLimit: Int = DEFAULT_RECENT_BLOCKS_LIMIT
+    private val recentBlocksLimit: Int = DEFAULT_RECENT_BLOCKS_LIMIT,
+    private val electrumFallbackClientFactory: (NetworkType) -> ScrupleRpcApi? = { null },
 ) {
     private val _state = MutableStateFlow(NodeConnectionState())
     val state: StateFlow<NodeConnectionState> = _state.asStateFlow()
 
     private val _activeClient = MutableStateFlow<ScrupleRpcApi?>(null)
     val activeClient: StateFlow<ScrupleRpcApi?> = _activeClient.asStateFlow()
+
+    /**
+     * Active RPC client for wallet operations (UTXOs, history, balance, send, RBF bump).
+     * Matches [activeClient] normally, and transparently routes to the Electrum fast-sync
+     * fallback server while an embedded on-phone node is starting or catching up behind tip.
+     */
+    private val _activeWalletClient = MutableStateFlow<ScrupleRpcApi?>(null)
+    val activeWalletClient: StateFlow<ScrupleRpcApi?> = _activeWalletClient.asStateFlow()
 
     private val idleEmbeddedState = MutableStateFlow(EmbeddedNodeState())
     val embeddedNodeState: StateFlow<EmbeddedNodeState>
@@ -53,6 +67,12 @@ class NodeManager(
     private var pollingJob: Job? = null
     private var pollingScope: CoroutineScope? = null
 
+    private val fallbackClients = HashMap<NetworkType, ScrupleRpcApi>()
+    @Volatile
+    private var lastElectrumProbeEpochMs: Long = 0L
+    @Volatile
+    private var lastKnownElectrumHeight: Long? = null
+
     /**
      * Loads persisted node profiles and active node ID from [store]. When an
      * [embeddedNodeController] is attached, transparently upgrades legacy default localhost
@@ -61,6 +81,7 @@ class NodeManager(
     suspend fun initialize(): NodeConnectionState {
         val rawProfiles = store.loadNodeProfiles()
         val savedActiveId = store.loadActiveNodeId()
+        val fallbackEnabled = store.loadElectrumFallbackEnabled()
         val upgradedProfiles = if (embeddedNodeController != null) {
             rawProfiles.map { it.upgradeIfLegacyDefault() }
         } else {
@@ -71,9 +92,36 @@ class NodeManager(
         if (upgradedProfiles != rawProfiles) {
             store.saveNodeProfiles(upgradedProfiles, resolvedActive?.id)
         }
+        _state.update { it.copy(electrumFallbackEnabled = fallbackEnabled) }
         applyProfilesState(upgradedProfiles, resolvedActive)
         if (resolvedActive != null) {
             prepareBackendForProfile(resolvedActive)
+        }
+        return _state.value
+    }
+
+    /**
+     * Enables or disables automatic Electrum fast-sync fallback while an embedded on-phone node
+     * is catching up behind tip. Persisted via [store].
+     */
+    suspend fun setElectrumFallbackEnabled(enabled: Boolean): NodeConnectionState {
+        store.saveElectrumFallbackEnabled(enabled)
+        if (!enabled) {
+            lastKnownElectrumHeight = null
+            lastElectrumProbeEpochMs = 0L
+            _activeWalletClient.value = _activeClient.value
+            _state.update {
+                it.copy(
+                    electrumFallbackEnabled = false,
+                    electrumFallbackActive = false,
+                    electrumFallbackUrl = null,
+                    electrumChainHeight = null,
+                    electrumFeeTiers = null,
+                    electrumDsProofs = emptyList(),
+                )
+            }
+        } else {
+            _state.update { it.copy(electrumFallbackEnabled = true) }
         }
         return _state.value
     }
@@ -207,11 +255,24 @@ class NodeManager(
         }
 
         val client = resolveClientForProfile(profile).getOrElse { err ->
+            val fallback = if (canUseElectrumFallback(profile)) {
+                pollElectrumFallback(profile.network, includeTelemetry = true)
+            } else {
+                null
+            }
+            if (fallback != null) {
+                _activeWalletClient.value = fallback.client
+            }
             _state.update {
                 it.copy(
                     status = ConnectionStatus.ERROR,
                     latencyMs = null,
-                    errorMessage = err.message ?: "Failed to initialize node connection"
+                    errorMessage = err.message ?: "Failed to initialize node connection",
+                    electrumFallbackActive = fallback != null,
+                    electrumFallbackUrl = fallback?.url,
+                    electrumChainHeight = fallback?.info?.height,
+                    electrumFeeTiers = fallback?.feeTiers,
+                    electrumDsProofs = fallback?.dsProofs ?: emptyList(),
                 )
             }
             return Result.failure(err)
@@ -237,42 +298,139 @@ class NodeManager(
             } else {
                 ConnectionStatus.ERROR
             }
+            val fallback = if (canUseElectrumFallback(profile)) {
+                pollElectrumFallback(profile.network, includeTelemetry = true)
+            } else {
+                null
+            }
+            if (fallback != null) {
+                _activeWalletClient.value = fallback.client
+            }
             _state.update {
                 it.copy(
                     status = nextStatus,
                     latencyMs = null,
-                    errorMessage = err.message ?: "Failed to reach node"
+                    errorMessage = err.message ?: "Failed to reach node",
+                    electrumFallbackActive = fallback != null,
+                    electrumFallbackUrl = fallback?.url,
+                    electrumChainHeight = fallback?.info?.height,
+                    electrumFeeTiers = fallback?.feeTiers,
+                    electrumDsProofs = fallback?.dsProofs ?: emptyList(),
                 )
             }
             return Result.failure(err)
         }
 
-        // Fetch secondary telemetry concurrently; failures here degrade gracefully without losing info.
+        val nowMs = clockEpochMs()
+        val canFallback = canUseElectrumFallback(profile)
+        val knownTip = lastKnownElectrumHeight
+        val localHeadersLagging = chainInfo.headerHeight > chainInfo.height + ELECTRUM_FALLBACK_LAG_BLOCKS
+        val localZeroOrUnpeered = chainInfo.height == 0L ||
+            (chainInfo.connectedPeers == 0 && (knownTip == null || chainInfo.height + ELECTRUM_FALLBACK_LAG_BLOCKS < knownTip))
+        val localBehindKnownElectrum = knownTip != null &&
+            chainInfo.height + ELECTRUM_FALLBACK_LAG_BLOCKS < knownTip
+        val probeIntervalDue = nowMs - lastElectrumProbeEpochMs >= ELECTRUM_TIP_PROBE_INTERVAL_MS
+        val shouldProbeElectrum = canFallback && (
+            localHeadersLagging ||
+                localZeroOrUnpeered ||
+                localBehindKnownElectrum ||
+                probeIntervalDue
+            )
+
+        // When an embedded node is actively catching up (IBD), avoid hammering it with heavy
+        // secondary RPCs (mempool, ban_list, headers, dsproofs) that contend for ChainState locks.
+        val isEmbeddedIbd = profile.isEmbeddedManaged &&
+            (chainInfo.headerHeight > chainInfo.height || localZeroOrUnpeered || localBehindKnownElectrum)
+
+        // Fetch secondary telemetry + optional Electrum probe concurrently.
         val secondary = try {
             coroutineScope {
-                val mempoolDeferred = async { client.getMempool().getOrNull() }
-                val peersDeferred = async { client.getPeers().getOrNull() }
-                val bansDeferred = async { client.getBanList().getOrNull() }
-                val headersDeferred = async {
-                    client.getHeaders(fromHeight = null, count = recentBlocksLimit).getOrNull()
+                val electrumDeferred = if (shouldProbeElectrum) {
+                    async {
+                        val needsFullTelemetry = localHeadersLagging || localZeroOrUnpeered || localBehindKnownElectrum
+                        pollElectrumFallback(profile.network, includeTelemetry = needsFullTelemetry)
+                    }
+                } else {
+                    null
                 }
-                val dsProofsDeferred = async { client.getDsProofs().getOrNull() }
 
-                SecondaryPollData(
-                    mempool = mempoolDeferred.await(),
-                    peers = peersDeferred.await(),
-                    bans = bansDeferred.await(),
-                    headers = headersDeferred.await()?.headers?.sortedByDescending { it.height },
-                    dsProofs = dsProofsDeferred.await()
-                )
+                when {
+                    profile.isElectrum -> {
+                        val mempoolDeferred = async { client.getMempool().getOrNull() }
+                        val headersDeferred = async {
+                            client.getHeaders(fromHeight = null, count = recentBlocksLimit).getOrNull()
+                        }
+                        val dsProofsDeferred = async { client.getDsProofs().getOrNull() }
+                        SecondaryPollData(
+                            mempool = mempoolDeferred.await(),
+                            peers = emptyList(),
+                            bans = emptyList(),
+                            headers = headersDeferred.await()?.headers?.sortedByDescending { it.height },
+                            dsProofs = dsProofsDeferred.await(),
+                            electrumFallback = null,
+                        )
+                    }
+                    isEmbeddedIbd -> {
+                        val peersDeferred = async { client.getPeers().getOrNull() }
+                        SecondaryPollData(
+                            mempool = null,
+                            peers = peersDeferred.await(),
+                            bans = null,
+                            headers = null,
+                            dsProofs = null,
+                            electrumFallback = electrumDeferred?.await(),
+                        )
+                    }
+                    else -> {
+                        val mempoolDeferred = async { client.getMempool().getOrNull() }
+                        val peersDeferred = async { client.getPeers().getOrNull() }
+                        val bansDeferred = async { client.getBanList().getOrNull() }
+                        val headersDeferred = async {
+                            client.getHeaders(fromHeight = null, count = recentBlocksLimit).getOrNull()
+                        }
+                        val dsProofsDeferred = async { client.getDsProofs().getOrNull() }
+                        SecondaryPollData(
+                            mempool = mempoolDeferred.await(),
+                            peers = peersDeferred.await(),
+                            bans = bansDeferred.await(),
+                            headers = headersDeferred.await()?.headers?.sortedByDescending { it.height },
+                            dsProofs = dsProofsDeferred.await(),
+                            electrumFallback = electrumDeferred?.await(),
+                        )
+                    }
+                }
             }
         } catch (e: CancellationException) {
             throw e
         }
 
+        val initialFallback = secondary.electrumFallback
+        val resolvedTipHeight = initialFallback?.info?.height ?: lastKnownElectrumHeight
+        val isLocalBehind = chainInfo.height == 0L ||
+            chainInfo.headerHeight > chainInfo.height + ELECTRUM_FALLBACK_LAG_BLOCKS ||
+            (resolvedTipHeight != null && chainInfo.height + ELECTRUM_FALLBACK_LAG_BLOCKS < resolvedTipHeight)
+
+        // If our periodic probe discovered the local node fell behind, fetch full Electrum telemetry now.
+        val activeFallback = if (canFallback && isLocalBehind && initialFallback != null) {
+            if (initialFallback.feeTiers != null) {
+                initialFallback
+            } else {
+                pollElectrumFallback(profile.network, includeTelemetry = true) ?: initialFallback
+            }
+        } else {
+            null
+        }
+
+        if (activeFallback != null) {
+            _activeWalletClient.value = activeFallback.client
+        } else {
+            _activeWalletClient.value = client
+        }
+
         val mempoolSummary = secondary.mempool ?: _state.value.mempool
         val feeTiers = mempoolSummary?.let { FeeRateTiers.fromMempool(it) } ?: FeeRateTiers()
-        val isSyncing = chainInfo.headerHeight > chainInfo.height
+        val isSyncing = chainInfo.headerHeight > chainInfo.height ||
+            (resolvedTipHeight != null && chainInfo.height + ELECTRUM_FALLBACK_LAG_BLOCKS < resolvedTipHeight)
         val mismatchWarning = buildNetworkMismatchWarning(profile.network, chainInfo.network)
         val syncedAt = clockEpochMs()
 
@@ -290,7 +448,12 @@ class NodeManager(
                 feeTiers = feeTiers,
                 peers = secondary.peers ?: current.peers,
                 banList = secondary.bans ?: current.banList,
-                dsProofs = secondary.dsProofs ?: current.dsProofs
+                dsProofs = secondary.dsProofs ?: current.dsProofs,
+                electrumFallbackActive = activeFallback != null,
+                electrumFallbackUrl = activeFallback?.url,
+                electrumChainHeight = if (activeFallback != null) activeFallback.info.height else resolvedTipHeight,
+                electrumFeeTiers = activeFallback?.feeTiers,
+                electrumDsProofs = activeFallback?.dsProofs ?: emptyList(),
             )
         }
         Result.success(updated)
@@ -356,10 +519,20 @@ class NodeManager(
         val controller = embeddedNodeController ?: return
         if (profile.isEmbeddedManaged) {
             val preferredPort = preferredPortFor(profile)
+            // Arm Electrum fallback immediately while the embedded node boots so wallet sync
+            // does not have to wait for native node initialization or IBD.
+            if (canUseElectrumFallback(profile)) {
+                getOrCreateElectrumFallbackClient(profile.network)?.let { fb ->
+                    _activeWalletClient.value = fb
+                }
+            }
             _state.update { it.copy(status = ConnectionStatus.CONNECTING, errorMessage = null) }
             controller.ensureRunning(profile.network, preferredPort).fold(
                 onSuccess = { started ->
-                    bindEmbeddedClient(profile, started)
+                    val bound = bindEmbeddedClient(profile, started)
+                    if (!_state.value.electrumFallbackActive) {
+                        _activeWalletClient.value = bound
+                    }
                 },
                 onFailure = { err ->
                     _state.update {
@@ -435,6 +608,17 @@ class NodeManager(
             runCatching { clientFactory(profile) }.getOrNull()
         }
         _activeClient.value = nextClient
+        if (resetChainData) {
+            lastKnownElectrumHeight = null
+            lastElectrumProbeEpochMs = 0L
+            _activeWalletClient.value = if (active != null && canUseElectrumFallback(active)) {
+                getOrCreateElectrumFallbackClient(active.network) ?: nextClient
+            } else {
+                nextClient
+            }
+        } else if (_activeWalletClient.value == null) {
+            _activeWalletClient.value = nextClient
+        }
 
         _state.update { current ->
             if (resetChainData) {
@@ -453,7 +637,8 @@ class NodeManager(
                     } else {
                         null
                     },
-                    hasPlaintextHttpWarning = active?.hasPlaintextHttpWarning ?: false
+                    hasPlaintextHttpWarning = active?.hasPlaintextHttpWarning ?: false,
+                    electrumFallbackEnabled = current.electrumFallbackEnabled,
                 )
             } else {
                 current.copy(
@@ -462,6 +647,56 @@ class NodeManager(
                     hasPlaintextHttpWarning = active?.hasPlaintextHttpWarning ?: false
                 )
             }
+        }
+    }
+
+    private fun canUseElectrumFallback(profile: NodeProfile): Boolean =
+        _state.value.electrumFallbackEnabled &&
+            profile.isEmbeddedManaged &&
+            getOrCreateElectrumFallbackClient(profile.network) != null
+
+    private fun getOrCreateElectrumFallbackClient(network: NetworkType): ScrupleRpcApi? =
+        synchronized(fallbackClients) {
+            fallbackClients[network] ?: electrumFallbackClientFactory(network)?.also {
+                fallbackClients[network] = it
+            }
+        }
+
+    private suspend fun pollElectrumFallback(
+        network: NetworkType,
+        includeTelemetry: Boolean,
+    ): ElectrumFallbackSnapshot? {
+        val fbClient = getOrCreateElectrumFallbackClient(network) ?: return null
+        lastElectrumProbeEpochMs = clockEpochMs()
+        val info = fbClient.getInfo().getOrNull() ?: return null
+        if (info.network.isNotBlank() && !info.network.equals(network.rpcName, ignoreCase = true)) {
+            return null
+        }
+        lastKnownElectrumHeight = info.height
+        if (!includeTelemetry) {
+            return ElectrumFallbackSnapshot(
+                client = fbClient,
+                url = fbClient.config.baseUrl,
+                info = info,
+                feeTiers = null,
+                dsProofs = emptyList(),
+            )
+        }
+        return try {
+            coroutineScope {
+                val mempoolDeferred = async { fbClient.getMempool().getOrNull() }
+                val dsDeferred = async { fbClient.getDsProofs().getOrDefault(emptyList()) }
+                val mempool = mempoolDeferred.await()
+                ElectrumFallbackSnapshot(
+                    client = fbClient,
+                    url = fbClient.config.baseUrl,
+                    info = info,
+                    feeTiers = mempool?.let { FeeRateTiers.fromMempool(it) } ?: FeeRateTiers(),
+                    dsProofs = dsDeferred.await(),
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
         }
     }
 
@@ -478,12 +713,21 @@ class NodeManager(
         return "Profile expects ${expected.displayLabel}, but node reports '${reported.uppercase()}'"
     }
 
+    private data class ElectrumFallbackSnapshot(
+        val client: ScrupleRpcApi,
+        val url: String,
+        val info: ChainInfoDto,
+        val feeTiers: FeeRateTiers?,
+        val dsProofs: List<com.scruple.wallet.network.dto.DoubleSpendProofDto>,
+    )
+
     private data class SecondaryPollData(
         val mempool: com.scruple.wallet.network.dto.MempoolSummaryDto?,
         val peers: List<com.scruple.wallet.network.dto.PeerInfoDto>?,
         val bans: List<com.scruple.wallet.network.dto.BanInfoDto>?,
         val headers: List<com.scruple.wallet.network.dto.HeaderInfoDto>?,
-        val dsProofs: List<com.scruple.wallet.network.dto.DoubleSpendProofDto>?
+        val dsProofs: List<com.scruple.wallet.network.dto.DoubleSpendProofDto>?,
+        val electrumFallback: ElectrumFallbackSnapshot? = null,
     )
 
     private inline fun <T> MutableStateFlow<T>.updateAndGet(transform: (T) -> T): T {
@@ -496,6 +740,23 @@ class NodeManager(
 
     companion object {
         const val DEFAULT_RECENT_BLOCKS_LIMIT: Int = 30
+        const val ELECTRUM_FALLBACK_LAG_BLOCKS: Long = 2L
+        const val ELECTRUM_TIP_PROBE_INTERVAL_MS: Long = 60_000L
         private const val IDLE_WAIT_MS: Long = 2_000L
+
+        val DEFAULT_ELECTRUM_FALLBACK_FACTORY: (NetworkType) -> ScrupleRpcApi? = { network ->
+            when (network) {
+                NetworkType.MAINNET -> ElectrumRpcClient(
+                    RpcEndpointConfig(
+                        baseUrl = ElectrumRpcClient.DEFAULT_MAINNET_ELECTRUM_URL,
+                        connectTimeoutMs = 8_000L,
+                        readTimeoutMs = 20_000L,
+                        writeTimeoutMs = 8_000L,
+                        callTimeoutMs = 30_000L,
+                    ),
+                )
+                NetworkType.TESTNET, NetworkType.DEVNET -> null
+            }
+        }
     }
 }

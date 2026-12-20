@@ -395,10 +395,11 @@ class MainViewModelTest {
         }
 
         val (container, vm) = createContainer()
-        // Seed default profiles (Mainnet + Testnet localhost)
+        // Seed default profiles (Mainnet On-Phone + Electrum Mainnet + Testnet On-Phone)
         container.initialize(seedDefaultNodeIfEmpty = true)
-        waitUntil { vm.nodeUiState.value.profiles.size == 2 }
+        waitUntil { vm.nodeUiState.value.profiles.size == 3 }
         assertTrue(vm.nodeUiState.value.profiles.any { it.network == NodeNetworkBadge.TESTNET })
+        assertTrue(vm.nodeUiState.value.profiles.any { it.isElectrum && it.network == NodeNetworkBadge.MAINNET })
 
         // Point Mainnet profile to MockWebServer, create wallet, sync Mainnet UTXO, derive multisig vault
         vm.nodeActions.onSaveProfile(

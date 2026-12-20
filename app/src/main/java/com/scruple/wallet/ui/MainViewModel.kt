@@ -258,6 +258,7 @@ class MainViewModel(
     private var pendingDeepLink: ScrupleDeepLink? = null
     private var lastSyncedTipHeight: Long = -1L
     private var lastSyncedMempoolSig: String = ""
+    private var lastSyncedUsingElectrum: Boolean = false
     private var lastSyncedWalletName: String? = null
     private var lastAppliedNetwork: Network? = null
 
@@ -449,23 +450,32 @@ class MainViewModel(
                 }
         }
 
-        // Automatically sync wallet when the node connects, chain tip height advances, or live mempool changes.
+        // Automatically sync wallet when the node (or Electrum fallback) is ready, chain tip advances, or live mempool changes.
         viewModelScope.launch {
             combine(
                 container.nodeManager.state.map { node ->
-                    val mempoolSig = node.mempool?.txs
-                        ?.map { tx -> tx.txid.lowercase() }
-                        ?.sorted()
-                        ?.joinToString(",")
-                        ?: "len:${node.chainInfo?.mempoolLen ?: 0}"
+                    val mempoolSig = if (node.electrumFallbackActive) {
+                        "electrum:${node.electrumChainHeight ?: 0L}:${node.electrumFeeTiers?.mempoolTxCount ?: 0}"
+                    } else {
+                        node.mempool?.txs
+                            ?.map { tx -> tx.txid.lowercase() }
+                            ?.sorted()
+                            ?.joinToString(",")
+                            ?: "len:${node.chainInfo?.mempoolLen ?: 0}"
+                    }
+                    val isLocalIbd = !node.electrumFallbackActive &&
+                        node.status == ConnectionStatus.SYNCING &&
+                        node.activeProfile?.isEmbeddedManaged == true
                     NodeSyncSignal(
-                        isConnected = node.isConnected,
-                        height = node.height,
+                        isConnected = node.isWalletReady,
+                        height = node.effectiveWalletHeight,
                         activeProfileId = node.activeProfile?.id,
                         effectiveNetwork = node.chainInfo?.network
                             ?.takeIf { n -> n.isNotBlank() }
                             ?: node.activeProfile?.network?.rpcName,
                         mempoolTxSignature = mempoolSig,
+                        usingElectrumFallback = node.electrumFallbackActive,
+                        isLocalIbd = isLocalIbd,
                     )
                 }.distinctUntilChanged(),
                 container.walletRepository.state.map { it.isUnlocked to it.activeWalletName }
@@ -485,19 +495,29 @@ class MainViewModel(
                             )
                         }
                     }
+                    // When Electrum fallback is disabled and the embedded node is actively doing IBD,
+                    // avoid hammering the local node's ChainState lock with repeated full wallet rescans
+                    // on every intermediate block height tick. Sync once on connect and again once caught up.
+                    val skipIntermediateIbdSync = signal.isLocalIbd &&
+                        walletName == lastSyncedWalletName &&
+                        lastSyncedTipHeight >= 0L &&
+                        signal.usingElectrumFallback == lastSyncedUsingElectrum
                     if (signal.isConnected &&
+                        !skipIntermediateIbdSync &&
                         (signal.height != lastSyncedTipHeight ||
                             signal.mempoolTxSignature != lastSyncedMempoolSig ||
+                            signal.usingElectrumFallback != lastSyncedUsingElectrum ||
                             walletName != lastSyncedWalletName)
                     ) {
                         lastSyncedTipHeight = signal.height
                         lastSyncedMempoolSig = signal.mempoolTxSignature
+                        lastSyncedUsingElectrum = signal.usingElectrumFallback
                         lastSyncedWalletName = walletName
                         withContext(ioDispatcher) {
                             container.walletRepository.syncWallet()
                         }
                         refreshAllMultisigVaultBalances()
-                    } else if (signal.isConnected) {
+                    } else if (signal.isConnected && !signal.isLocalIbd) {
                         val savedVaults = container.walletRepository.state.value.activeWallet?.multisigVaults.orEmpty()
                         if (savedVaults.any { it.id !in vaultBalancesCache.value }) {
                             refreshAllMultisigVaultBalances()
@@ -507,6 +527,7 @@ class MainViewModel(
                     _fallbackPayout.value = null
                     lastSyncedWalletName = null
                     lastSyncedMempoolSig = ""
+                    lastSyncedUsingElectrum = false
                 }
             }
         }
@@ -1210,7 +1231,7 @@ class MainViewModel(
                             )
                         }
                         postToast("Opened wallet '${wallet.name}'")
-                        if (container.nodeManager.activeClient.value != null) {
+                        if (hasWalletRpcClient()) {
                             container.walletRepository.syncWallet()
                         }
                     },
@@ -1421,7 +1442,7 @@ class MainViewModel(
                     onboarding = WalletOnboardingUiState(),
                 )
             }
-            if (container.nodeManager.activeClient.value != null) {
+            if (hasWalletRpcClient()) {
                 viewModelScope.launch(ioDispatcher) {
                     container.walletRepository.syncWallet()
                 }
@@ -1509,7 +1530,7 @@ class MainViewModel(
                             )
                         }
                         postToast("Imported wallet '${info.name}'")
-                        if (container.nodeManager.activeClient.value != null) {
+                        if (hasWalletRpcClient()) {
                             launch(ioDispatcher) { container.walletRepository.rescanWallet() }
                         }
                     },
@@ -1551,7 +1572,7 @@ class MainViewModel(
                             )
                         }
                         postToast("Unlocked '$targetName'")
-                        if (container.nodeManager.activeClient.value != null) {
+                        if (hasWalletRpcClient()) {
                             launch(ioDispatcher) { container.walletRepository.syncWallet() }
                         }
                     },
@@ -4580,11 +4601,17 @@ class MainViewModel(
             _nodeLocal.update { it.copy(isSyncingNow = true) }
             viewModelScope.launch(ioDispatcher) {
                 val res = container.nodeManager.syncNow()
-                if (res.isSuccess && container.walletRepository.state.value.isUnlocked) {
+                if ((res.isSuccess || container.nodeManager.state.value.electrumFallbackActive) &&
+                    container.walletRepository.state.value.isUnlocked
+                ) {
                     container.walletRepository.syncWallet()
                 }
                 _nodeLocal.update { it.copy(isSyncingNow = false) }
-                res.onFailure { err -> postToast(err.message ?: "Node sync failed") }
+                res.onFailure { err ->
+                    if (!container.nodeManager.state.value.electrumFallbackActive) {
+                        postToast(err.message ?: "Node sync failed")
+                    }
+                }
             }
         },
         onSwitchProfile = { profileId ->
@@ -4702,7 +4729,9 @@ class MainViewModel(
             _nodeLocal.update { it.copy(isSyncingNow = true) }
             viewModelScope.launch(ioDispatcher) {
                 val res = container.nodeManager.restartEmbeddedNode()
-                if (res.isSuccess && container.walletRepository.state.value.isUnlocked) {
+                if ((res.isSuccess || container.nodeManager.state.value.electrumFallbackActive) &&
+                    container.walletRepository.state.value.isUnlocked
+                ) {
                     container.walletRepository.syncWallet()
                 }
                 _nodeLocal.update { it.copy(isSyncingNow = false) }
@@ -4712,7 +4741,29 @@ class MainViewModel(
                 )
             }
         },
+        onElectrumFallbackChanged = { enabled ->
+            viewModelScope.launch(ioDispatcher) {
+                container.nodeManager.setElectrumFallbackEnabled(enabled)
+                val syncRes = container.nodeManager.syncNow()
+                if ((syncRes.isSuccess || container.nodeManager.state.value.electrumFallbackActive) &&
+                    container.walletRepository.state.value.isUnlocked
+                ) {
+                    container.walletRepository.syncWallet()
+                }
+                postToast(
+                    if (enabled) {
+                        "Electrum fast-sync fallback enabled"
+                    } else {
+                        "Electrum fast-sync fallback disabled (local node only)"
+                    },
+                )
+            }
+        },
     )
+
+    private fun hasWalletRpcClient(): Boolean =
+        container.nodeManager.activeWalletClient.value != null ||
+            container.nodeManager.activeClient.value != null
 
     // -----------------------------------------------------------------------
     // Internal Orchestration Helpers
@@ -5199,6 +5250,21 @@ class MainViewModel(
                 pollIntervalSecs = existing?.pollIntervalSecs ?: NodeProfile.DEFAULT_POLL_INTERVAL_SECS,
             )
         }
+        if (draft.isElectrum) {
+            val url = draft.rpcUrl.trim().ifBlank {
+                com.scruple.wallet.network.rpc.ElectrumRpcClient.DEFAULT_MAINNET_ELECTRUM_URL
+            }
+            RpcEndpointConfig.parseAndNormalizeUrl(url)
+            return NodeProfile(
+                id = draft.id ?: UUID.randomUUID().toString(),
+                name = draft.name.trim().ifBlank { "Electrum ${network.displayName} (Fast)" },
+                rpcUrl = url,
+                network = network,
+                mode = NodeMode.ELECTRUM,
+                authToken = "",
+                pollIntervalSecs = existing?.pollIntervalSecs ?: NodeProfile.DEFAULT_POLL_INTERVAL_SECS,
+            )
+        }
         val url = draft.rpcUrl.trim()
         val parsed = RpcEndpointConfig.parseAndNormalizeUrl(url)
         val isLoopback = RpcEndpointConfig.isLoopbackHost(parsed.host)
@@ -5270,12 +5336,16 @@ class MainViewModel(
             unconfirmedTxCount = repo.balance.unconfirmedTxCount,
         )
 
-        val nodeStatusUi = when (node.status) {
-            ConnectionStatus.CONNECTED -> NodeStatusUi.CONNECTED
-            ConnectionStatus.SYNCING -> NodeStatusUi.SYNCING
-            ConnectionStatus.CONNECTING -> NodeStatusUi.CONNECTING
-            ConnectionStatus.DISCONNECTED -> NodeStatusUi.DISCONNECTED
-            ConnectionStatus.UNAUTHORIZED, ConnectionStatus.ERROR -> NodeStatusUi.ERROR
+        val nodeStatusUi = if (node.electrumFallbackActive) {
+            NodeStatusUi.CONNECTED
+        } else {
+            when (node.status) {
+                ConnectionStatus.CONNECTED -> NodeStatusUi.CONNECTED
+                ConnectionStatus.SYNCING -> NodeStatusUi.SYNCING
+                ConnectionStatus.CONNECTING -> NodeStatusUi.CONNECTING
+                ConnectionStatus.DISCONNECTED -> NodeStatusUi.DISCONNECTED
+                ConnectionStatus.UNAUTHORIZED, ConnectionStatus.ERROR -> NodeStatusUi.ERROR
+            }
         }
 
         val minerBanner = ActiveMinerBannerUi(
@@ -6572,10 +6642,12 @@ class MainViewModel(
                 isActive = profile.id == node.activeProfile?.id,
                 cookieToken = profile.authToken,
                 isEmbedded = profile.isEmbeddedManaged,
+                isElectrum = profile.isElectrum,
             )
         }
         val activeUi = profilesUi.firstOrNull { it.isActive }
         val isEmbeddedNode = node.activeProfile?.isEmbeddedManaged == true
+        val isElectrumNode = node.activeProfile?.isElectrum == true
         val isEmbeddedStarting = isEmbeddedNode && embedded.status == EmbeddedNodeStatus.STARTING
         val embeddedStatusLabel = if (!isEmbeddedNode) {
             null
@@ -6643,10 +6715,10 @@ class MainViewModel(
             mempoolCount = node.mempool?.count ?: info?.mempoolLen ?: 0,
             mempoolBytes = node.mempool?.bytes ?: info?.mempoolBytes ?: 0L,
             feeTiers = NodeFeeTiersUi(
-                minGrPerByte = node.feeTiers.minGrPerByte,
-                normalGrPerByte = node.feeTiers.normalGrPerByte,
-                priorityGrPerByte = node.feeTiers.priorityGrPerByte,
-                mempoolTxCount = node.feeTiers.mempoolTxCount,
+                minGrPerByte = node.effectiveFeeTiers.minGrPerByte,
+                normalGrPerByte = node.effectiveFeeTiers.normalGrPerByte,
+                priorityGrPerByte = node.effectiveFeeTiers.priorityGrPerByte,
+                mempoolTxCount = node.effectiveFeeTiers.mempoolTxCount,
             ),
             recentBlocks = node.recentBlocks.map { hdr ->
                 NodeBlockItemUi(
@@ -6692,8 +6764,13 @@ class MainViewModel(
             isTestingConnection = local.isTestingConnection,
             testConnectionResult = local.testConnectionResult,
             isEmbeddedNode = isEmbeddedNode,
+            isElectrumNode = isElectrumNode,
             embeddedNodeStatus = embeddedStatusLabel,
             isEmbeddedStarting = isEmbeddedStarting,
+            electrumFallbackEnabled = node.electrumFallbackEnabled,
+            electrumFallbackActive = node.electrumFallbackActive,
+            electrumFallbackUrl = node.electrumFallbackUrl,
+            electrumChainHeight = node.electrumChainHeight,
         )
     }
 
@@ -6929,6 +7006,8 @@ class MainViewModel(
         val activeProfileId: String?,
         val effectiveNetwork: String?,
         val mempoolTxSignature: String = "",
+        val usingElectrumFallback: Boolean = false,
+        val isLocalIbd: Boolean = false,
     )
 
     private data class EcashSyncTrigger(

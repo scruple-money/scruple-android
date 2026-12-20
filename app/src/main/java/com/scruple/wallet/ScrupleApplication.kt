@@ -32,7 +32,8 @@ class ScrupleApplication : Application() {
             appContainer.initialize(seedDefaultNodeIfEmpty = true)
             appContainer.startNodePolling(appScope)
             if (appContainer.walletRepository.state.value.isUnlocked &&
-                appContainer.nodeManager.activeClient.value != null
+                (appContainer.nodeManager.activeWalletClient.value != null ||
+                    appContainer.nodeManager.activeClient.value != null)
             ) {
                 appContainer.walletRepository.syncWallet()
             }

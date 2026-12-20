@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
@@ -187,12 +188,14 @@ fun NodeScreen(
             }
         }
 
-        // 4. App Settings Card (Theme + Screen-Capture Protection)
+        // 4. App Settings Card (Theme + Fast-Sync Fallback + Screen-Capture Protection)
         item(key = "settings") {
             AppSettingsCard(
                 themeOption = state.themeOption,
+                electrumFallbackEnabled = state.electrumFallbackEnabled,
                 screenCaptureProtectionEnabled = state.screenCaptureProtectionEnabled,
                 onThemeChanged = actions.onThemeChanged,
+                onElectrumFallbackChanged = actions.onElectrumFallbackChanged,
                 onScreenCaptureProtectionChanged = actions.onScreenCaptureProtectionChanged,
             )
         }
@@ -224,6 +227,7 @@ fun NodeScreen(
                     cookieToken = profile.cookieToken,
                     network = profile.network,
                     isEmbedded = profile.isEmbedded,
+                    isElectrum = profile.isElectrum,
                 )
             },
             onNewProfile = {
@@ -261,6 +265,7 @@ private fun ActiveNodeHeroCard(
     val semantic = MaterialTheme.scrupleColors
     val profile = state.activeProfile
     val isEmbedded = state.isEmbeddedNode || profile?.isEmbedded == true
+    val isElectrum = state.isElectrumNode || profile?.isElectrum == true
 
     val (statusLabel, statusTone, showDot) = if (isEmbedded && state.isEmbeddedStarting) {
         Triple("STARTING", StatusTone.INFO, true)
@@ -294,6 +299,12 @@ private fun ActiveNodeHeroCard(
                         text = "ON-PHONE",
                         tone = StatusTone.PRIMARY,
                         icon = Icons.Outlined.PhoneAndroid,
+                    )
+                } else if (isElectrum) {
+                    StatusPill(
+                        text = "ELECTRUM",
+                        tone = StatusTone.INFO,
+                        icon = Icons.Outlined.Bolt,
                     )
                 }
             }
@@ -331,11 +342,44 @@ private fun ActiveNodeHeroCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (profile?.hasCookieAuth == true || isEmbedded) {
+            if ((profile?.hasCookieAuth == true || isEmbedded) && !isElectrum) {
                 StatusPill(
                     text = if (isEmbedded) "Auto Cookie" else "Cookie",
                     tone = StatusTone.MUTED,
                     icon = Icons.Outlined.Lock,
+                )
+            }
+        }
+
+        // Electrum fast-sync fallback banner when embedded node is behind
+        if (state.electrumFallbackActive) {
+            Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(ScrupleRadius.md))
+                    .background(semantic.info.copy(alpha = ScrupleColors.BadgeTintAlpha))
+                    .padding(ScrupleSpacing.sm),
+                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Bolt,
+                    contentDescription = null,
+                    tint = semantic.info,
+                    modifier = Modifier.size(16.dp),
+                )
+                val hostLabel = state.electrumFallbackUrl
+                    ?.removePrefix("https://")
+                    ?.removePrefix("http://")
+                    ?.substringBefore('/')
+                    ?.ifBlank { "electrum.scruple.money" }
+                    ?: "electrum.scruple.money"
+                val tipText = state.electrumChainHeight?.let { " (#${formatInt(it)})" }.orEmpty()
+                Text(
+                    text = "Fast Sync active via $hostLabel$tipText while on-phone node catches up. Balances & sends are ready now.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = semantic.info,
                 )
             }
         }
@@ -556,12 +600,16 @@ private fun ChainOverviewCard(
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "HEADERS",
+                    text = if (state.electrumFallbackActive && (state.electrumChainHeight ?: 0L) > state.headerHeight) {
+                        "NETWORK TIP"
+                    } else {
+                        "HEADERS"
+                    },
                     style = ScrupleTextStyles.sectionEyebrow,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "#${formatInt(state.headerHeight)}",
+                    text = "#${formatInt(state.effectiveTargetHeight)}",
                     style = MaterialTheme.typography.headlineSmall.tabular(),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -569,7 +617,7 @@ private fun ChainOverviewCard(
         }
 
         // Sync Progress Bar
-        if (state.headerHeight > 0L) {
+        if (state.effectiveTargetHeight > 0L) {
             Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
             LinearProgressIndicator(
                 progress = { state.syncProgress },
@@ -1028,14 +1076,52 @@ private fun PeersSectionCard(
 @Composable
 private fun AppSettingsCard(
     themeOption: ThemeOption,
+    electrumFallbackEnabled: Boolean,
     screenCaptureProtectionEnabled: Boolean,
     onThemeChanged: (ThemeOption) -> Unit,
+    onElectrumFallbackChanged: (Boolean) -> Unit,
     onScreenCaptureProtectionChanged: (Boolean) -> Unit,
 ) {
     val semantic = MaterialTheme.scrupleColors
 
     ScrupleCard {
-        SectionHeader(title = "Appearance & Security")
+        SectionHeader(title = "Sync, Appearance & Security")
+        Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Bolt,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Electrum Fast-Sync Fallback",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "Use electrum.scruple.money for instant balances & sends while your on-phone Mainnet node catches up. Turn off for local-node-only privacy.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = electrumFallbackEnabled,
+                onCheckedChange = onElectrumFallbackChanged,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(ScrupleSpacing.md))
+        HorizontalDivider(color = semantic.hairline)
         Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
 
         Text(
@@ -1180,6 +1266,11 @@ private fun NodeProfileBottomSheet(
                                                 text = "ON-PHONE",
                                                 tone = StatusTone.PRIMARY,
                                             )
+                                        } else if (profile.isElectrum) {
+                                            StatusPill(
+                                                text = "ELECTRUM",
+                                                tone = StatusTone.INFO,
+                                            )
                                         }
                                     }
                                     Text(
@@ -1224,6 +1315,7 @@ private fun NodeProfileBottomSheet(
             } else {
                 // Add / Edit Profile form
                 var isEmbedded by remember(initialDraft) { mutableStateOf(initialDraft.isEmbedded) }
+                var isElectrum by remember(initialDraft) { mutableStateOf(initialDraft.isElectrum) }
                 var name by remember(initialDraft) { mutableStateOf(initialDraft.name) }
                 var rpcUrl by remember(initialDraft) { mutableStateOf(initialDraft.rpcUrl) }
                 var cookieToken by remember(initialDraft) { mutableStateOf(initialDraft.cookieToken) }
@@ -1240,17 +1332,33 @@ private fun NodeProfileBottomSheet(
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                 )
                 SegmentedTabs(
-                    options = listOf("On-Phone Node", "Remote RPC"),
-                    selectedIndex = if (isEmbedded) 0 else 1,
+                    options = listOf("On-Phone", "Electrum", "Remote RPC"),
+                    selectedIndex = when {
+                        isEmbedded -> 0
+                        isElectrum -> 1
+                        else -> 2
+                    },
                     onSelect = { idx ->
                         val nextEmbedded = idx == 0
-                        if (nextEmbedded != isEmbedded) {
+                        val nextElectrum = idx == 1
+                        if (nextEmbedded != isEmbedded || nextElectrum != isElectrum) {
                             isEmbedded = nextEmbedded
-                            if (nextEmbedded) {
-                                rpcUrl = "http://127.0.0.1:${network.defaultRpcPort}"
-                                cookieToken = ""
-                                if (name.isBlank()) {
-                                    name = "On-Phone ${network.displayName}"
+                            isElectrum = nextElectrum
+                            when {
+                                nextEmbedded -> {
+                                    rpcUrl = "http://127.0.0.1:${network.defaultRpcPort}"
+                                    cookieToken = ""
+                                    if (name.isBlank() || name.startsWith("Electrum ")) {
+                                        name = "On-Phone ${network.displayName}"
+                                    }
+                                }
+                                nextElectrum -> {
+                                    network = NodeNetworkBadge.MAINNET
+                                    rpcUrl = com.scruple.wallet.network.rpc.ElectrumRpcClient.DEFAULT_MAINNET_ELECTRUM_URL
+                                    cookieToken = ""
+                                    if (name.isBlank() || name.startsWith("On-Phone ")) {
+                                        name = "Electrum Mainnet (Fast)"
+                                    }
                                 }
                             }
                         }
@@ -1319,6 +1427,37 @@ private fun NodeProfileBottomSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                } else if (isElectrum) {
+                    OutlinedTextField(
+                        value = rpcUrl,
+                        onValueChange = { rpcUrl = it },
+                        label = { Text("Electrum Server URL") },
+                        placeholder = { Text(com.scruple.wallet.network.rpc.ElectrumRpcClient.DEFAULT_MAINNET_ELECTRUM_URL) },
+                        singleLine = true,
+                        textStyle = ScrupleTextStyles.monoData,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ScrupleRadius.md))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(ScrupleSpacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Bolt,
+                            contentDescription = null,
+                            tint = semantic.info,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Instant balance & history sync over HTTPS without running the on-phone node (saves battery, CPU, and ~256 MB RAM).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 } else {
                     OutlinedTextField(
                         value = rpcUrl,
@@ -1350,7 +1489,11 @@ private fun NodeProfileBottomSheet(
                 }
 
                 val effectiveName = name.trim().ifBlank {
-                    if (isEmbedded) "On-Phone ${network.displayName}" else ""
+                    when {
+                        isEmbedded -> "On-Phone ${network.displayName}"
+                        isElectrum -> "Electrum ${network.displayName} (Fast)"
+                        else -> ""
+                    }
                 }
                 val effectiveRpcUrl = if (isEmbedded) {
                     "http://127.0.0.1:${network.defaultRpcPort}"
@@ -1361,9 +1504,10 @@ private fun NodeProfileBottomSheet(
                     id = initialDraft.id,
                     name = effectiveName,
                     rpcUrl = effectiveRpcUrl,
-                    cookieToken = if (isEmbedded) "" else cookieToken.trim(),
+                    cookieToken = if (isEmbedded || isElectrum) "" else cookieToken.trim(),
                     network = network,
                     isEmbedded = isEmbedded,
+                    isElectrum = isElectrum,
                 )
 
                 Row(

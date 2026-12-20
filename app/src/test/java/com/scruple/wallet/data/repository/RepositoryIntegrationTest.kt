@@ -943,12 +943,14 @@ class RepositoryIntegrationTest {
         val container = createContainer(sqisignBackend = backend)
         container.initialize(seedDefaultNodeIfEmpty = true)
 
-        // Both Mainnet (active default) and Testnet (127.0.0.1:28332) must be seeded out of the box.
+        // Mainnet On-Phone (active default), Electrum Mainnet (Fast), and Testnet On-Phone are seeded.
         val profiles = container.nodeManager.state.value.profiles
-        assertEquals(2, profiles.size)
-        val mainnetProfile = profiles.firstOrNull { it.network == NetworkType.MAINNET }
+        assertEquals(3, profiles.size)
+        val mainnetProfile = profiles.firstOrNull { it.network == NetworkType.MAINNET && it.isEmbeddedManaged }
+        val electrumProfile = profiles.firstOrNull { it.network == NetworkType.MAINNET && it.isElectrum }
         val testnetProfile = profiles.firstOrNull { it.network == NetworkType.TESTNET }
         assertNotNull(mainnetProfile)
+        assertNotNull(electrumProfile)
         assertNotNull(testnetProfile)
         assertEquals(mainnetProfile!!.id, container.nodeManager.state.value.activeProfile?.id)
         assertEquals("http://127.0.0.1:28332", testnetProfile!!.rpcUrl)
@@ -1144,8 +1146,9 @@ class RepositoryIntegrationTest {
         container.initialize(seedDefaultNodeIfEmpty = true)
 
         val upgraded = container.nodeManager.state.value.profiles
-        assertEquals(2, upgraded.size)
-        assertTrue(upgraded.all { it.mode == NodeMode.EMBEDDED })
+        assertEquals(3, upgraded.size)
+        assertEquals(2, upgraded.count { it.mode == NodeMode.EMBEDDED })
+        assertEquals(1, upgraded.count { it.mode == NodeMode.ELECTRUM })
         assertEquals(listOf("mainnet"), startedNetworks.toList())
         assertEquals(EmbeddedNodeStatus.RUNNING, embeddedController.state.value.status)
 

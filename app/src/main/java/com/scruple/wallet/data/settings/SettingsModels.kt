@@ -43,4 +43,5 @@ data class AppSettings(
     val poolProfiles: List<SavedPoolProfile> = emptyList(),
     val activePoolId: String? = null,
     val miningTargetMode: MiningTargetMode = MiningTargetMode.SOLO,
+    val electrumFallbackEnabled: Boolean = true,
 )

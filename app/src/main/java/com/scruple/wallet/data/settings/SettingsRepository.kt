@@ -59,6 +59,7 @@ class SettingsRepository(
     val poolProfilesFlow: Flow<List<SavedPoolProfile>> = settings.map { it.poolProfiles }
     val activePoolIdFlow: Flow<String?> = settings.map { it.activePoolId }
     val miningTargetModeFlow: Flow<MiningTargetMode> = settings.map { it.miningTargetMode }
+    val electrumFallbackEnabledFlow: Flow<Boolean> = settings.map { it.electrumFallbackEnabled }
 
     /** Reads the current [AppSettings] snapshot once. */
     suspend fun getSettings(): AppSettings = settings.first()
@@ -70,6 +71,18 @@ class SettingsRepository(
     override suspend fun loadNodeProfiles(): List<NodeProfile> = getSettings().nodeProfiles
 
     override suspend fun loadActiveNodeId(): String? = getSettings().activeNodeId
+
+    override suspend fun loadElectrumFallbackEnabled(): Boolean = getSettings().electrumFallbackEnabled
+
+    override suspend fun saveElectrumFallbackEnabled(enabled: Boolean) {
+        setElectrumFallbackEnabled(enabled)
+    }
+
+    suspend fun setElectrumFallbackEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_ELECTRUM_FALLBACK_ENABLED] = enabled
+        }
+    }
 
     override suspend fun saveNodeProfiles(profiles: List<NodeProfile>, activeNodeId: String?) {
         val encoded = json.encodeToString(ListSerializer(NodeProfile.serializer()), profiles)
@@ -260,6 +273,7 @@ class SettingsRepository(
             poolProfiles = poolProfiles,
             activePoolId = resolvedActivePoolId,
             miningTargetMode = miningTargetMode,
+            electrumFallbackEnabled = prefs[KEY_ELECTRUM_FALLBACK_ENABLED] ?: true,
         )
     }
 
@@ -281,6 +295,7 @@ class SettingsRepository(
         private val KEY_POOL_PROFILES_JSON = stringPreferencesKey("pool_profiles_json")
         private val KEY_ACTIVE_POOL_ID = stringPreferencesKey("active_pool_id")
         private val KEY_MINING_TARGET_MODE = stringPreferencesKey("mining_target_mode")
+        private val KEY_ELECTRUM_FALLBACK_ENABLED = booleanPreferencesKey("electrum_fallback_enabled")
 
         private val DEFAULT_JSON: Json = Json {
             ignoreUnknownKeys = true

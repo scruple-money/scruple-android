@@ -57,10 +57,11 @@ enum class NetworkType(
     }
 }
 
-/** Whether the profile runs the built-in on-phone node, a remote/LAN RPC server, or a manually managed localhost daemon. */
+/** Whether the profile runs the built-in on-phone node, an Electrum light server, a remote/LAN RPC server, or a manually managed localhost daemon. */
 @Serializable
 enum class NodeMode {
     EMBEDDED,
+    ELECTRUM,
     REMOTE,
     LOCALHOST
 }
@@ -105,6 +106,9 @@ data class NodeProfile(
 
     val hasPlaintextHttpWarning: Boolean
         get() = !isHttps && !isLoopback
+
+    val isElectrum: Boolean
+        get() = mode == NodeMode.ELECTRUM
 
     /**
      * True when this profile should be automatically started and cookie-authenticated by the
@@ -157,6 +161,19 @@ data class NodeProfile(
 
         fun defaultEmbedded(network: NetworkType = NetworkType.MAINNET): NodeProfile =
             defaultLocalhost(network)
+
+        fun defaultElectrum(
+            network: NetworkType = NetworkType.MAINNET,
+            url: String = com.scruple.wallet.network.rpc.ElectrumRpcClient.DEFAULT_MAINNET_ELECTRUM_URL,
+        ): NodeProfile = NodeProfile(
+            id = "electrum-${network.rpcName}",
+            name = "Electrum ${network.displayName} (Fast)",
+            rpcUrl = url,
+            network = network,
+            mode = NodeMode.ELECTRUM,
+            authToken = "",
+            pollIntervalSecs = DEFAULT_POLL_INTERVAL_SECS
+        )
     }
 }
 
@@ -243,16 +260,44 @@ data class NodeConnectionState(
     val feeTiers: FeeRateTiers = FeeRateTiers(),
     val peers: List<PeerInfoDto> = emptyList(),
     val banList: List<BanInfoDto> = emptyList(),
-    val dsProofs: List<DoubleSpendProofDto> = emptyList()
+    val dsProofs: List<DoubleSpendProofDto> = emptyList(),
+    val electrumFallbackEnabled: Boolean = true,
+    val electrumFallbackActive: Boolean = false,
+    val electrumFallbackUrl: String? = null,
+    val electrumChainHeight: Long? = null,
+    val electrumFeeTiers: FeeRateTiers? = null,
+    val electrumDsProofs: List<DoubleSpendProofDto> = emptyList(),
 ) {
     val isConnected: Boolean
         get() = status == ConnectionStatus.CONNECTED || status == ConnectionStatus.SYNCING
+
+    /** True when either the active node or the Electrum fast-sync fallback can serve wallet calls. */
+    val isWalletReady: Boolean
+        get() = isConnected || electrumFallbackActive
 
     val height: Long
         get() = chainInfo?.height ?: 0L
 
     val headerHeight: Long
         get() = chainInfo?.headerHeight ?: 0L
+
+    /** Best known chain height for wallet balance/confirmations (Electrum tip when fallback is active). */
+    val effectiveWalletHeight: Long
+        get() = if (electrumFallbackActive && electrumChainHeight != null) {
+            electrumChainHeight
+        } else {
+            height
+        }
+
+    /** Effective header/target height including Electrum's known tip during early IBD. */
+    val effectiveTargetHeight: Long
+        get() = maxOf(headerHeight, electrumChainHeight ?: 0L)
+
+    val effectiveFeeTiers: FeeRateTiers
+        get() = if (electrumFallbackActive && electrumFeeTiers != null) electrumFeeTiers else feeTiers
+
+    val effectiveDsProofs: List<DoubleSpendProofDto>
+        get() = if (electrumFallbackActive) electrumDsProofs else dsProofs
 }
 
 /**
@@ -263,15 +308,19 @@ interface NodeProfileStore {
     suspend fun loadNodeProfiles(): List<NodeProfile>
     suspend fun loadActiveNodeId(): String?
     suspend fun saveNodeProfiles(profiles: List<NodeProfile>, activeNodeId: String?)
+    suspend fun loadElectrumFallbackEnabled(): Boolean = true
+    suspend fun saveElectrumFallbackEnabled(enabled: Boolean) {}
 }
 
 /** In-memory default [NodeProfileStore] for standalone usage or unit testing. */
 class InMemoryNodeProfileStore(
     initialProfiles: List<NodeProfile> = emptyList(),
-    initialActiveId: String? = initialProfiles.firstOrNull()?.id
+    initialActiveId: String? = initialProfiles.firstOrNull()?.id,
+    initialElectrumFallbackEnabled: Boolean = true,
 ) : NodeProfileStore {
     private var profiles: List<NodeProfile> = initialProfiles
     private var activeId: String? = initialActiveId
+    private var electrumFallbackEnabled: Boolean = initialElectrumFallbackEnabled
 
     override suspend fun loadNodeProfiles(): List<NodeProfile> = profiles
 
@@ -280,5 +329,11 @@ class InMemoryNodeProfileStore(
     override suspend fun saveNodeProfiles(profiles: List<NodeProfile>, activeNodeId: String?) {
         this.profiles = profiles
         this.activeId = activeNodeId
+    }
+
+    override suspend fun loadElectrumFallbackEnabled(): Boolean = electrumFallbackEnabled
+
+    override suspend fun saveElectrumFallbackEnabled(enabled: Boolean) {
+        this.electrumFallbackEnabled = enabled
     }
 }

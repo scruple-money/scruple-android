@@ -48,6 +48,7 @@ data class NodeProfileItemUi(
     val isActive: Boolean,
     val cookieToken: String = "",
     val isEmbedded: Boolean = false,
+    val isElectrum: Boolean = false,
 ) {
     val showPlaintextHttpWarning: Boolean get() = !isEmbedded && !isHttps && !isLoopback
 }
@@ -60,6 +61,7 @@ data class NodeProfileDraft(
     val cookieToken: String = "",
     val network: NodeNetworkBadge = NodeNetworkBadge.TESTNET,
     val isEmbedded: Boolean = false,
+    val isElectrum: Boolean = false,
 )
 
 @Immutable
@@ -142,21 +144,33 @@ data class NodeUiState(
     val isTestingConnection: Boolean = false,
     val testConnectionResult: String? = null,
     val isEmbeddedNode: Boolean = false,
+    val isElectrumNode: Boolean = false,
     val embeddedNodeStatus: String? = null,
     val isEmbeddedStarting: Boolean = false,
+    val electrumFallbackEnabled: Boolean = true,
+    val electrumFallbackActive: Boolean = false,
+    val electrumFallbackUrl: String? = null,
+    val electrumChainHeight: Long? = null,
 ) {
     val storageModeLabel: String
         get() = when {
+            isElectrumNode -> "Electrum Light"
             prunedBelowHeight > 0L -> "Pruned (#$prunedBelowHeight+)"
             txIndexEnabled -> "Archive · txindex"
             else -> "Archive"
         }
 
+    val effectiveTargetHeight: Long
+        get() = maxOf(headerHeight, electrumChainHeight ?: 0L)
+
     val syncProgress: Float
-        get() = when {
-            headerHeight <= 0L -> 0f
-            chainHeight >= headerHeight -> 1f
-            else -> (chainHeight.toFloat() / headerHeight.toFloat()).coerceIn(0f, 1f)
+        get() {
+            val target = effectiveTargetHeight
+            return when {
+                target <= 0L -> 0f
+                chainHeight >= target -> 1f
+                else -> (chainHeight.toFloat() / target.toFloat()).coerceIn(0f, 1f)
+            }
         }
 }
 
@@ -177,4 +191,5 @@ data class NodeActions(
     val onThemeChanged: (ThemeOption) -> Unit = {},
     val onScreenCaptureProtectionChanged: (Boolean) -> Unit = {},
     val onRestartEmbeddedNode: () -> Unit = {},
+    val onElectrumFallbackChanged: (Boolean) -> Unit = {},
 )

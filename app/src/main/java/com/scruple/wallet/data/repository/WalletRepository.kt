@@ -58,6 +58,8 @@ import com.scruple.wallet.network.node.FeeRateTiers
 import com.scruple.wallet.network.node.NodeManager
 import com.scruple.wallet.network.rpc.ScrupleRpcApi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -573,7 +575,7 @@ class WalletRepository(
     ): Result<RescanSummary> = mutex.withLock {
         val session = unlockedSession
             ?: return@withLock Result.failure(IllegalStateException("Wallet is locked"))
-        val rpc = nodeManager.activeClient.value
+        val rpc = resolveWalletRpcClient()
             ?: return@withLock Result.failure(IllegalStateException("No active Scruple node configured"))
 
         _state.update { it.copy(isSyncing = true, lastError = null) }
@@ -595,21 +597,41 @@ class WalletRepository(
                 gapLimit = gapLimit.coerceAtLeast(1),
             )
 
-            val mempool = rpc.getMempool().getOrNull()
+            val utxoMap = rescan.utxos.associate { it.outpoint to it.utxo }
+            val allAddrHexes = rescan.wallet.keys.map { it.addrHashHex.lowercase() }.distinct()
+
+            // Run mempool, address history, and double-spend proof queries concurrently to cut
+            // sync round-trips by ~3x on remote RPC and Electrum endpoints.
+            val (mempool, historyRes, dsProofs) = coroutineScope {
+                val mempoolDeferred = async { rpc.getMempool().getOrNull() }
+                val historyDeferred = if (allAddrHexes.isNotEmpty()) {
+                    async {
+                        rpc.getAddressHistory(
+                            addrHashes = allAddrHexes,
+                            includeMempool = true,
+                            limit = historyLimit,
+                            offset = 0,
+                        )
+                    }
+                } else {
+                    null
+                }
+                val dsDeferred = async {
+                    rpc.getDsProofs().getOrDefault(nodeManager.state.value.effectiveDsProofs)
+                }
+                Triple(
+                    mempoolDeferred.await(),
+                    historyDeferred?.await(),
+                    dsDeferred.await(),
+                )
+            }
+
             if (mempool != null) {
                 val activeMempoolIds = mempool.txs.map { it.txid.lowercase() }.toHashSet()
                 mempoolTxCache.keys.retainAll(activeMempoolIds)
             }
 
-            val utxoMap = rescan.utxos.associate { it.outpoint to it.utxo }
-            val allAddrHexes = rescan.wallet.keys.map { it.addrHashHex.lowercase() }.distinct()
-            val rpcHistory = if (allAddrHexes.isNotEmpty()) {
-                val historyRes = rpc.getAddressHistory(
-                    addrHashes = allAddrHexes,
-                    includeMempool = true,
-                    limit = historyLimit,
-                    offset = 0,
-                )
+            val rpcHistory = if (allAddrHexes.isNotEmpty() && historyRes != null) {
                 val baseHistory = historyRes.getOrElse {
                     fallbackMempoolHistoryFromGetTx(
                         rpc = rpc,
@@ -638,8 +660,7 @@ class WalletRepository(
             }
 
             val feePresets = mempool?.let { FeeRateTiers.fromMempool(it).toCore() }
-                ?: nodeManager.state.value.feeTiers.toCore()
-            val dsProofs = rpc.getDsProofs().getOrDefault(nodeManager.state.value.dsProofs)
+                ?: nodeManager.state.value.effectiveFeeTiers.toCore()
 
             val confirmedTxids = rpcHistory
                 .filter { it.blockHeight != null && it.confirmations > 0L }
@@ -1794,13 +1815,16 @@ class WalletRepository(
 
         suspend fun queryBatch(addrHashes: List<String>) {
             if (addrHashes.isEmpty()) return
-            val utxoDtos = rpc.getUtxos(addrHashes).getOrThrow()
+            val (utxoDtos, seen) = coroutineScope {
+                val utxosDeferred = async { rpc.getUtxos(addrHashes) }
+                val seenDeferred = async { rpc.getSeenAddresses(addrHashes) }
+                utxosDeferred.await().getOrThrow() to seenDeferred.await().getOrThrow()
+            }
             for (dto in utxoDtos) {
                 val core = dto.toCore()
                 usedHashes.add(HexCodec.encode(core.utxo.output.addrHash))
                 allFound[core.outpoint] = core
             }
-            val seen = rpc.getSeenAddresses(addrHashes).getOrThrow()
             for (h in seen) {
                 usedHashes.add(h.trim().lowercase())
             }
@@ -1959,15 +1983,16 @@ class WalletRepository(
 
     private suspend fun fetchUsedHashesBestEffort(wallet: WalletData): Set<String> {
         val merged = HashSet<String>(knownUsedHashes)
-        val rpc = nodeManager.activeClient.value ?: return merged
+        val rpc = resolveWalletRpcClient() ?: return merged
         val hashes = wallet.keys.map { it.addrHashHex.lowercase() }.distinct()
         if (hashes.isEmpty()) return merged
-        rpc.getSeenAddresses(hashes).getOrNull()?.forEach { h ->
-            merged.add(h.trim().lowercase())
+        val (seenList, utxoList) = coroutineScope {
+            val seenDeferred = async { rpc.getSeenAddresses(hashes).getOrNull().orEmpty() }
+            val utxoDeferred = async { rpc.getUtxos(hashes).getOrNull().orEmpty() }
+            seenDeferred.await() to utxoDeferred.await()
         }
-        rpc.getUtxos(hashes).getOrNull()?.forEach { dto ->
-            merged.add(dto.utxo.output.addrHashHex.lowercase())
-        }
+        seenList.forEach { h -> merged.add(h.trim().lowercase()) }
+        utxoList.forEach { dto -> merged.add(dto.utxo.output.addrHashHex.lowercase()) }
         knownUsedHashes.addAll(merged)
         return merged
     }
@@ -2417,8 +2442,11 @@ class WalletRepository(
     private fun requireUnlockedSessionLocked(): UnlockedWalletSession =
         unlockedSession ?: throw IllegalStateException("Wallet is locked")
 
+    private fun resolveWalletRpcClient(): ScrupleRpcApi? =
+        nodeManager.activeWalletClient.value ?: nodeManager.activeClient.value
+
     private fun requireActiveRpcClient(): ScrupleRpcApi =
-        nodeManager.activeClient.value ?: throw IllegalStateException("No active Scruple node configured")
+        resolveWalletRpcClient() ?: throw IllegalStateException("No active Scruple node configured")
 
     private fun replaceSessionLocked(next: UnlockedWalletSession) {
         val prev = unlockedSession

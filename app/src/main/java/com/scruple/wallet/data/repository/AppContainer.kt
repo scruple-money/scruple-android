@@ -19,6 +19,7 @@ import com.scruple.wallet.network.node.NodeMode
 import com.scruple.wallet.network.node.NodeProfile
 import com.scruple.wallet.network.pairing.LanPairingSender
 import com.scruple.wallet.network.pairing.OkHttpLanPairingSender
+import com.scruple.wallet.network.rpc.ElectrumRpcClient
 import com.scruple.wallet.network.rpc.ScrupleRpcApi
 import com.scruple.wallet.network.rpc.ScrupleRpcClient
 import kotlinx.coroutines.CoroutineScope
@@ -69,6 +70,10 @@ class AppContainer(
                 activate = true,
             )
             nodeManager.addOrUpdateProfile(
+                NodeProfile.defaultElectrum(NetworkType.MAINNET),
+                activate = false,
+            )
+            nodeManager.addOrUpdateProfile(
                 NodeProfile.defaultEmbedded(NetworkType.TESTNET),
                 activate = false,
             )
@@ -80,6 +85,12 @@ class AppContainer(
                         activate = nodeState.activeProfile?.id == profile.id,
                     )
                 }
+            }
+            if (nodeManager.state.value.profiles.none { it.isElectrum && it.network == NetworkType.MAINNET }) {
+                nodeManager.addOrUpdateProfile(
+                    NodeProfile.defaultElectrum(NetworkType.MAINNET),
+                    activate = false,
+                )
             }
         }
 
@@ -126,7 +137,11 @@ class AppContainer(
             sqisignBackend: SqisignBackend = NativeSqisignBackend,
             hasherFactory: (() -> RandomXHasher)? = null,
             clientFactory: (NodeProfile) -> ScrupleRpcApi = { profile ->
-                ScrupleRpcClient(profile.toEndpointConfig())
+                if (profile.isElectrum) {
+                    ElectrumRpcClient(profile.toEndpointConfig())
+                } else {
+                    ScrupleRpcClient(profile.toEndpointConfig())
+                }
             },
             embeddedNodeController: EmbeddedNodeController? = EmbeddedNodeController(
                 baseDataDir = File(context.applicationContext.filesDir, NODE_DATA_DIR_NAME),
@@ -140,6 +155,7 @@ class AppContainer(
                 store = settingsRepository,
                 clientFactory = clientFactory,
                 embeddedNodeController = embeddedNodeController,
+                electrumFallbackClientFactory = NodeManager.DEFAULT_ELECTRUM_FALLBACK_FACTORY,
             )
             val walletsDir = File(appContext.filesDir, WALLETS_DIR_NAME)
             val walletStore = FileWalletStore(
