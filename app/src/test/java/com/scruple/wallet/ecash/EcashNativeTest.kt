@@ -171,4 +171,78 @@ class EcashNativeTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun exportMnemonic_returnsExactPhraseAndNeverAppearsInSnapshot() {
+        assumeTrue("Host libscruple_ecash.so must be available", NativeEcashBackend.isAvailable)
+        val tmpDir = Files.createTempDirectory("scruple-ecash-export-mnemonic-test").toFile()
+        val tmpDirRandom = Files.createTempDirectory("scruple-ecash-export-random-test").toFile()
+        try {
+            // 1. Deterministic mnemonic wallet
+            NativeEcashBackend.openOrInit(
+                walletDir = tmpDir.absolutePath,
+                network = "testnet",
+                mnemonic = testMnemonic,
+                passphrase = "secret",
+            )
+            val exported = NativeEcashBackend.exportMnemonic()
+            assertEquals(testMnemonic, exported)
+            val rawSnapJson = EcashNative.getSnapshot()
+            assertTrue("Snapshot JSON must not contain mnemonic", !rawSnapJson.contains(testMnemonic))
+            assertTrue("Snapshot JSON must not contain 'mnemonic' key", !rawSnapJson.contains("\"mnemonic\""))
+
+            // 2. Auto-generated independent mnemonic wallet (non-shared-seed flow)
+            NativeEcashBackend.close()
+            NativeEcashBackend.openOrInit(
+                walletDir = tmpDirRandom.absolutePath,
+                network = "testnet",
+                mnemonic = null,
+                passphrase = null,
+            )
+            val generated = NativeEcashBackend.exportMnemonic()
+            assertEquals(24, generated.trim().split(Regex("\\s+")).size)
+            val randomSnapJson = EcashNative.getSnapshot()
+            assertTrue("Snapshot JSON must not contain generated mnemonic", !randomSnapJson.contains(generated))
+        } finally {
+            NativeEcashBackend.close()
+            tmpDir.deleteRecursively()
+            tmpDirRandom.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recoverPending_reclaimAndDismissSentToken_nativeJniSymbolsLinked() {
+        assumeTrue("Host libscruple_ecash.so must be available", NativeEcashBackend.isAvailable)
+        val tmpDir = Files.createTempDirectory("scruple-ecash-recovery-jni-test").toFile()
+        try {
+            val snap = NativeEcashBackend.openOrInit(
+                walletDir = tmpDir.absolutePath,
+                network = "testnet",
+                mnemonic = testMnemonic,
+                passphrase = null,
+            )
+            assertEquals(0L, snap.totalPendingSendGrains)
+            assertEquals(0L, snap.totalUnclaimedSentGrains)
+            assertEquals(0, snap.pendingReceiveCount)
+            assertTrue(snap.pendingSends.isEmpty())
+            assertTrue(snap.sentTokens.isEmpty())
+
+            // recoverPending on clean wallet succeeds with empty lists
+            val recovered = NativeEcashBackend.recoverPending()
+            assertEquals(0, recovered.totalRecoveredCount)
+            assertTrue(recovered.errors.isEmpty())
+
+            // reclaimSentToken on missing id fails cleanly via JNI exception
+            val reclaimRes = runCatching { NativeEcashBackend.reclaimSentToken("nonexistent_send") }
+            assertTrue("Expected reclaiming unknown sentId to fail", reclaimRes.isFailure)
+            assertNotEquals("", reclaimRes.exceptionOrNull()?.message.orEmpty())
+
+            // dismissSentToken on missing id returns cleanly with current snapshot
+            val dismissSnap = NativeEcashBackend.dismissSentToken("nonexistent_send")
+            assertTrue(dismissSnap.sentTokens.isEmpty())
+        } finally {
+            NativeEcashBackend.close()
+            tmpDir.deleteRecursively()
+        }
+    }
 }

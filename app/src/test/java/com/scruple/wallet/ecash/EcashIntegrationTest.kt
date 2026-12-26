@@ -5,12 +5,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import com.scruple.wallet.core.crypto.AddressCodec
@@ -109,28 +111,31 @@ class EcashIntegrationTest {
             assertEquals(200_000L, claimed.amountGrains)
             assertEquals(200_000L, repo.state.value.snapshot.totalUnspentGrains)
 
-            // Send bearer token -> recorded in activityHistory
+            // Send bearer token -> tracked in canonical snapshot.sentTokens without duplicating activity.json
             val sent = repo.send(defaultFed.federationId, 50_000L, "coffee").getOrThrow()
             assertTrue(sent.token.startsWith("scashA"))
+            assertTrue(sent.sentId.isNotBlank())
             assertEquals(149_999L, repo.state.value.snapshot.totalUnspentGrains)
-            assertEquals(1, repo.state.value.activityHistory.size)
-            assertEquals("SENT", repo.state.value.activityHistory[0].kind)
-            assertEquals(50_000L, repo.state.value.activityHistory[0].amountGrains)
-            assertEquals("coffee", repo.state.value.activityHistory[0].memo)
+            assertEquals(50_000L, repo.state.value.snapshot.totalUnclaimedSentGrains)
+            assertEquals(1, repo.state.value.snapshot.sentTokens.size)
+            assertEquals(sent.sentId, repo.state.value.snapshot.sentTokens[0].id)
+            assertEquals("UNCLAIMED", repo.state.value.snapshot.sentTokens[0].state)
+            assertEquals("coffee", repo.state.value.snapshot.sentTokens[0].memo)
+            assertTrue(repo.state.value.activityHistory.isEmpty())
 
             // Receive with mandatory swap-on-receipt -> recorded in activityHistory
             val recv = repo.receive("scruple://ecash/${sent.token}").getOrThrow()
             assertEquals(49_999L, recv.amountGrains)
-            assertEquals(2, repo.state.value.activityHistory.size)
+            assertEquals(1, repo.state.value.activityHistory.size)
             assertEquals("RECEIVED", repo.state.value.activityHistory[0].kind)
             assertEquals(49_999L, repo.state.value.activityHistory[0].amountGrains)
 
-            // Re-opening persists activity.json cleanly
+            // Re-opening persists activity.json cleanly alongside sent_tokens
             repo.close()
             repo.syncWithWalletSession("primary", wallet, null, Network.MAINNET).getOrThrow()
-            assertEquals(2, repo.state.value.activityHistory.size)
+            assertEquals(1, repo.state.value.activityHistory.size)
             assertEquals("RECEIVED", repo.state.value.activityHistory[0].kind)
-            assertEquals("SENT", repo.state.value.activityHistory[1].kind)
+            assertEquals(1, repo.state.value.snapshot.sentTokens.size)
 
             // Melt client-side validations on Mainnet: reject Testnet address & dust, accept Mainnet address
             val testnetAddr = AddressCodec.formatBech32m(
@@ -529,14 +534,16 @@ class EcashIntegrationTest {
 
             assertEquals(1, repo.state.value.snapshot.federations.size)
             assertTrue(repo.state.value.snapshot.totalUnspentGrains > 0L)
-            assertEquals(1, repo.state.value.activityHistory.size)
+            assertEquals(1, repo.state.value.snapshot.sentTokens.size)
 
-            // Remove mint unconditionally despite remaining unspent balance, pending withdrawal, and pending deposit
+            // Remove mint unconditionally despite remaining unspent balance, pending withdrawal, sent tokens, and pending deposit
             val afterSnap = repo.removeFederation(joined.federationId).getOrThrow()
             assertTrue(afterSnap.federations.isEmpty())
             assertEquals(0L, afterSnap.totalUnspentGrains)
             assertTrue(afterSnap.pendingMintQuotes.isEmpty())
             assertTrue(afterSnap.pendingMelts.isEmpty())
+            assertTrue(afterSnap.sentTokens.isEmpty())
+            assertTrue(afterSnap.pendingSends.isEmpty())
             assertTrue(repo.state.value.activityHistory.isEmpty())
             assertEquals(null, repo.state.value.selectedFederationId)
 
@@ -657,11 +664,16 @@ class EcashIntegrationTest {
         composeRule.onNodeWithContentDescription("Remove mint").assertIsDisplayed().performClick()
         assertEquals(mint.federationId, removeTarget)
 
-        // Dialog warns about balance & pending transfers, and still allows immediate confirmation
+        // Dialog warns about balance & pending transfers, and requires explicit checkbox confirmation
+        // when active deposits/pending sends/unclaimed sent tokens are present.
         composeRule.onNodeWithText("Remove 'mint.testnet.example'?").assertIsDisplayed()
         composeRule.onNodeWithText("Available balance: ℈2.5 XSL").assertIsDisplayed()
         composeRule.onNodeWithText("1 pending withdrawal").assertIsDisplayed()
-        composeRule.onNodeWithText("1 pending deposit").assertIsDisplayed()
+        composeRule.onNodeWithText("1 pending deposit (℈1.00 XSL)").assertIsDisplayed()
+        composeRule.onNodeWithText("Remove Mint").assertIsDisplayed().assertIsNotEnabled()
+        composeRule.onNodeWithText(
+            "I understand removing this mint deletes local deposit quotes and pending send records",
+        ).performScrollTo().assertIsDisplayed().performClick()
         composeRule.onNodeWithText("Remove Mint").assertIsDisplayed().assertIsEnabled().performClick()
         assertTrue(confirmedRemove)
     }
@@ -731,6 +743,187 @@ class EcashIntegrationTest {
         composeRule.onNodeWithText("Opening wallet…").assertIsDisplayed()
         composeRule.onNodeWithText("Create Wallet").assertDoesNotExist()
     }
+
+    @Test
+    fun repository_reclaimDismissRecoverPendingAndExportMnemonic() = runTest {
+        val initialPendingSend = EcashPendingSendDto(
+            requestId = "send_interrupted_1",
+            fedId = FakeEcashBackend.FED_ID,
+            amountGrains = 25_000L,
+            feeGrains = 1L,
+            changeGrains = 74_999L,
+            memo = "interrupted",
+        )
+        val fake = FakeEcashBackend(
+            initialJoined = true,
+            initialBalance = 100_000L,
+            initialPendingSends = listOf(initialPendingSend),
+        )
+        val tmpDir = Files.createTempDirectory("ecash-recovery-hardening-test").toFile()
+        try {
+            val repo = EcashRepository(ecashBaseDir = tmpDir, backend = fake)
+
+            // Shared-seed wallet: exportMnemonic is rejected because eCash shares the main seed
+            repo.syncWithWalletSession("primary", sampleWalletData(), null, Network.MAINNET).getOrThrow()
+            assertTrue(repo.state.value.usesSharedWalletSeed)
+            assertTrue(repo.state.value.hasPendingOperations)
+            assertTrue(repo.exportMnemonic().isFailure)
+
+            // Recover interrupted pending send -> moves into sentTokens and clears pendingSends
+            val recRes = repo.recoverPending().getOrThrow()
+            assertEquals(1, recRes.recoveredSends.size)
+            assertEquals(1, recRes.totalRecoveredCount)
+            assertFalse(repo.state.value.hasPendingOperations)
+            assertEquals(1, repo.state.value.snapshot.sentTokens.size)
+            val recoveredToken = repo.state.value.snapshot.sentTokens.first()
+            assertEquals("send_interrupted_1", recoveredToken.id)
+            assertEquals("UNCLAIMED", recoveredToken.state)
+
+            // Cannot dismiss an UNCLAIMED sent token
+            assertTrue(repo.dismissSentToken(recoveredToken.id).isFailure)
+
+            // Reclaim unclaimed sent token -> returns balance minus fee and marks RECLAIMED
+            val balBeforeReclaim = repo.state.value.snapshot.totalUnspentGrains
+            val reclaimRes = repo.reclaimSentToken(recoveredToken.id).getOrThrow()
+            assertEquals(recoveredToken.id, reclaimRes.sentId)
+            assertEquals(24_999L, reclaimRes.amountGrains)
+            assertEquals(balBeforeReclaim + 24_999L, repo.state.value.snapshot.totalUnspentGrains)
+            assertEquals("RECLAIMED", repo.state.value.snapshot.sentTokens.first().state)
+            assertEquals(0L, repo.state.value.snapshot.totalUnclaimedSentGrains)
+
+            // Reclaimed (terminal) token can now be dismissed
+            repo.dismissSentToken(recoveredToken.id).getOrThrow()
+            assertTrue(repo.state.value.snapshot.sentTokens.isEmpty())
+
+            // Reclaim failure when recipient already claimed still refreshes snapshot to CLAIMED
+            val sent2 = repo.send(FakeEcashBackend.FED_ID, 30_000L, "dinner").getOrThrow()
+            assertEquals("UNCLAIMED", repo.state.value.snapshot.sentTokens.first().state)
+            fake.markClaimedOnNextReclaimId = sent2.sentId
+            val failedReclaim = repo.reclaimSentToken(sent2.sentId)
+            assertTrue(failedReclaim.isFailure)
+            assertEquals("CLAIMED", repo.state.value.snapshot.sentTokens.first().state)
+            assertEquals(0L, repo.state.value.snapshot.totalUnclaimedSentGrains)
+
+            // Non-shared-seed wallet (mnemonicEntropyHex = null): exportMnemonic succeeds and never enters state
+            repo.close()
+            val nonSharedWallet = WalletData(
+                masterSeedHex = "11".repeat(32),
+                mnemonicEntropyHex = null,
+            )
+            repo.syncWithWalletSession("legacy_seed", nonSharedWallet, null, Network.MAINNET).getOrThrow()
+            assertFalse(repo.state.value.usesSharedWalletSeed)
+            val exported = repo.exportMnemonic().getOrThrow()
+            assertEquals(fake.exportedMnemonic, exported)
+            assertFalse(repo.state.value.toString().contains(exported))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun repository_deduplicatesLegacyActivityAgainstSentTokensWithoutCollapsingDistinctSends() {
+        val fed = FakeEcashBackend.FED_ID
+        val sentTokens = listOf(
+            EcashSentTokenDto(
+                id = "sent_exact",
+                fedId = fed,
+                treeId = 0,
+                leafIndex = 10,
+                amountGrains = 50_000L,
+                feeGrains = 1L,
+                memo = "coffee",
+                token = "scashAtoken1",
+                createdUnix = 1_700_000_100L,
+                state = "UNCLAIMED",
+            ),
+            EcashSentTokenDto(
+                id = "sent_legacy_match",
+                fedId = fed,
+                treeId = 0,
+                leafIndex = 11,
+                amountGrains = 20_000L,
+                feeGrains = 1L,
+                memo = "snacks",
+                token = "scashAtoken2",
+                createdUnix = 1_700_000_200L,
+                state = "CLAIMED",
+            ),
+            EcashSentTokenDto(
+                id = "sent_restored_unclaimed",
+                fedId = fed,
+                treeId = 0,
+                leafIndex = 12,
+                amountGrains = 15_000L,
+                feeGrains = 0L,
+                memo = "",
+                token = "scashAtoken3",
+                createdUnix = 0L,
+                state = "UNCLAIMED",
+            ),
+        )
+        val activity = listOf(
+            // Exact sentId match -> drop
+            EcashActivityRecord(
+                id = "act_1",
+                kind = "SENT",
+                fedId = fed,
+                amountGrains = 50_000L,
+                memo = "coffee",
+                timestampEpochMs = 1_700_000_105_000L,
+                sentId = "sent_exact",
+            ),
+            // Legacy SENT record matching (fedId, amount, memo, timestamp within 120s) -> drop
+            EcashActivityRecord(
+                id = "act_2",
+                kind = "SENT",
+                fedId = fed,
+                amountGrains = 20_000L,
+                memo = "snacks",
+                timestampEpochMs = 1_700_000_250_000L,
+            ),
+            // Legacy SENT record with same amount/memo but far older timestamp -> KEEP!
+            EcashActivityRecord(
+                id = "act_3_old_distinct",
+                kind = "SENT",
+                fedId = fed,
+                amountGrains = 20_000L,
+                memo = "snacks",
+                timestampEpochMs = 1_699_000_000_000L,
+            ),
+            // Two historical 15_000 sends, only ONE restored in sentTokens -> drop 1, keep 1!
+            EcashActivityRecord(
+                id = "act_4_restored_dup",
+                kind = "SENT",
+                fedId = fed,
+                amountGrains = 15_000L,
+                memo = "tip",
+                timestampEpochMs = 1_700_000_300_000L,
+            ),
+            EcashActivityRecord(
+                id = "act_5_second_15k",
+                kind = "SENT",
+                fedId = fed,
+                amountGrains = 15_000L,
+                memo = "tip",
+                timestampEpochMs = 1_700_000_400_000L,
+            ),
+            // RECEIVED record -> always keep
+            EcashActivityRecord(
+                id = "act_6_received",
+                kind = "RECEIVED",
+                fedId = fed,
+                amountGrains = 50_000L,
+                memo = "coffee",
+                timestampEpochMs = 1_700_000_100_000L,
+            ),
+        )
+
+        val filtered = EcashRepository.filterNonDuplicateActivity(activity, sentTokens)
+        assertEquals(
+            listOf("act_3_old_distinct", "act_5_second_15k", "act_6_received"),
+            filtered.map { it.id },
+        )
+    }
 }
 
 private class FakeEcashBackend(
@@ -738,18 +931,28 @@ private class FakeEcashBackend(
     initialBalance: Long = 0L,
     private val initialNotes: List<EcashNoteDto> = emptyList(),
     initialMelt: EcashPendingMeltDto? = null,
+    initialPendingSends: List<EcashPendingSendDto> = emptyList(),
+    initialSentTokens: List<EcashSentTokenDto> = emptyList(),
 ) : EcashBackend {
     override val isAvailable: Boolean = true
     var failNextJoin: Boolean = false
     var lastJoinedUrls: List<String> = emptyList()
+    var markClaimedOnNextReclaimId: String? = null
+    val exportedMnemonic: String =
+        "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote"
     private var network: String = "mainnet"
     private var balance: Long = initialBalance
     private var joined = initialJoined
     private var quotePaid = false
     private var lastQuote: EcashMintQuoteDto? = null
     private var lastMelt: EcashPendingMeltDto? = initialMelt
+    private val pendingSends = initialPendingSends.toMutableList()
+    private val sentTokens = initialSentTokens.toMutableList()
+    private var sendSeq: Int = 1
 
     private fun currentSnapshot(): EcashSnapshotDto {
+        val unclaimedTotal = sentTokens.filter { it.isUnclaimed }.sumOf { it.amountGrains }
+        val pendingSendTotal = pendingSends.sumOf { it.amountGrains + it.feeGrains + it.changeGrains }
         val feds = if (joined) {
             val urls = if (network == "mainnet") {
                 listOf(
@@ -775,6 +978,8 @@ private class FakeEcashBackend(
                         listOf("guardian-0")
                     },
                     unspentGrains = balance,
+                    pendingSendGrains = pendingSendTotal,
+                    unclaimedSentGrains = unclaimedTotal,
                     unspentNoteCount = if (balance > 0L) 1 else 0,
                 ),
             )
@@ -785,10 +990,14 @@ private class FakeEcashBackend(
             network = network,
             sqisignPubkeyHex = "aa".repeat(83),
             totalUnspentGrains = balance,
+            totalPendingSendGrains = pendingSendTotal,
+            totalUnclaimedSentGrains = unclaimedTotal,
             federations = feds,
             notes = initialNotes,
             pendingMintQuotes = listOfNotNull(lastQuote),
             pendingMelts = listOfNotNull(lastMelt),
+            pendingSends = pendingSends.toList(),
+            sentTokens = sentTokens.toList(),
         )
     }
 
@@ -824,13 +1033,23 @@ private class FakeEcashBackend(
         quotePaid = false
         lastQuote = null
         lastMelt = null
+        pendingSends.clear()
+        sentTokens.clear()
         return currentSnapshot()
     }
 
     override fun setSoftBalanceCap(fedIdHex: String, capGrains: Long): EcashSnapshotDto = currentSnapshot()
 
     override fun syncFederation(fedIdHex: String): EcashSyncFederationResultDto =
-        EcashSyncFederationResultDto(FED_ID, 0, 0, 0, currentSnapshot())
+        EcashSyncFederationResultDto(
+            federationId = FED_ID,
+            updatedNotes = 0,
+            updatedSentTokens = 0,
+            polledMintQuotes = 0,
+            polledMelts = 0,
+            recoveredPendingCount = 0,
+            snapshot = currentSnapshot(),
+        )
 
     override fun mintQuote(fedIdHex: String, amountGrains: Long): EcashMintQuoteResultDto {
         quotePaid = false
@@ -866,8 +1085,27 @@ private class FakeEcashBackend(
 
     override fun send(fedIdHex: String, amountGrains: Long, memo: String): EcashSendResultDto {
         balance -= (amountGrains + 1L)
+        val sentId = "send_${sendSeq++}"
+        val token = "scashAfaketokenpayload_$sentId"
+        sentTokens.add(
+            0,
+            EcashSentTokenDto(
+                id = sentId,
+                fedId = fedIdHex,
+                treeId = 0,
+                leafIndex = sendSeq,
+                amountGrains = amountGrains,
+                feeGrains = 1L,
+                memo = memo,
+                token = token,
+                createdUnix = 1_700_000_000L + sendSeq,
+                state = "UNCLAIMED",
+                hasLockDescriptor = false,
+            ),
+        )
         return EcashSendResultDto(
-            token = "scashAfaketokenpayload1234567890",
+            sentId = sentId,
+            token = token,
             amountGrains = amountGrains,
             feeGrains = 1L,
             changeGrains = balance,
@@ -927,7 +1165,16 @@ private class FakeEcashBackend(
     }
 
     override fun restoreFederation(fedIdHex: String, gapLimit: Int): EcashRestoreResultDto =
-        EcashRestoreResultDto(fedIdHex, listOf(0), 0, 0, 0L, currentSnapshot())
+        EcashRestoreResultDto(
+            federationId = fedIdHex,
+            treesScanned = listOf(0),
+            totalHintsFound = 0,
+            unspentNotesRestored = 0,
+            restoredBalanceGrains = 0L,
+            unclaimedSentTokensRestored = 0,
+            unclaimedSentGrains = 0L,
+            snapshot = currentSnapshot(),
+        )
 
     override fun migrateRetiredNotes(fedIdHex: String): EcashMigrateResultDto =
         EcashMigrateResultDto(fedIdHex, 0, currentSnapshot())
@@ -943,6 +1190,73 @@ private class FakeEcashBackend(
             totalAmountGrains = 50_000L,
             hasLockDescriptor = false,
         )
+
+    override fun recoverPending(): EcashRecoverPendingResultDto {
+        val recovered = pendingSends.map { ps ->
+            val tok = "scashArecovered_${ps.requestId}"
+            sentTokens.add(
+                0,
+                EcashSentTokenDto(
+                    id = ps.requestId,
+                    fedId = ps.fedId,
+                    treeId = 0,
+                    leafIndex = sendSeq++,
+                    amountGrains = ps.amountGrains,
+                    feeGrains = ps.feeGrains,
+                    memo = ps.memo,
+                    token = tok,
+                    createdUnix = 1_700_000_500L,
+                    state = "UNCLAIMED",
+                    hasLockDescriptor = false,
+                ),
+            )
+            EcashRecoveredSendDto(
+                sentId = ps.requestId,
+                token = tok,
+                amountGrains = ps.amountGrains,
+                feeGrains = ps.feeGrains,
+                changeGrains = ps.changeGrains,
+            )
+        }
+        pendingSends.clear()
+        return EcashRecoverPendingResultDto(
+            recoveredSends = recovered,
+            snapshot = currentSnapshot(),
+        )
+    }
+
+    override fun reclaimSentToken(sentId: String): EcashReclaimResultDto {
+        val idx = sentTokens.indexOfFirst { it.id == sentId }
+        require(idx >= 0) { "Sent token '$sentId' not found" }
+        val rec = sentTokens[idx]
+        if (markClaimedOnNextReclaimId == sentId) {
+            markClaimedOnNextReclaimId = null
+            sentTokens[idx] = rec.copy(state = "CLAIMED")
+            throw RuntimeException("already claimed by recipient")
+        }
+        require(rec.isUnclaimed) { "Sent token is no longer unclaimed" }
+        val net = (rec.amountGrains - 1L).coerceAtLeast(1L)
+        balance += net
+        sentTokens[idx] = rec.copy(state = "RECLAIMED")
+        return EcashReclaimResultDto(
+            fedId = rec.fedId,
+            sentId = rec.id,
+            amountGrains = net,
+            treeId = rec.treeId,
+            leafIndex = rec.leafIndex + 100,
+            snapshot = currentSnapshot(),
+        )
+    }
+
+    override fun dismissSentToken(sentId: String): EcashSnapshotDto {
+        val idx = sentTokens.indexOfFirst { it.id == sentId }
+        if (idx < 0) return currentSnapshot()
+        require(sentTokens[idx].isTerminal) { "Cannot dismiss an unclaimed sent token" }
+        sentTokens.removeAt(idx)
+        return currentSnapshot()
+    }
+
+    override fun exportMnemonic(): String = exportedMnemonic
 
     companion object {
         const val FED_ID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

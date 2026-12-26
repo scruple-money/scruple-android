@@ -40,9 +40,11 @@ data class EcashFederationDto(
     @SerialName("epoch_id") val epochId: Long = 0L,
     @SerialName("epoch_timestamp") val epochTimestamp: Long = 0L,
     @SerialName("unspent_grains") val unspentGrains: Long = 0L,
+    @SerialName("pending_send_grains") val pendingSendGrains: Long = 0L,
     @SerialName("pending_melt_grains") val pendingMeltGrains: Long = 0L,
     @SerialName("pending_change_grains") val pendingChangeGrains: Long = 0L,
     @SerialName("pending_withdrawal_grains") val pendingWithdrawalGrains: Long = 0L,
+    @SerialName("unclaimed_sent_grains") val unclaimedSentGrains: Long = 0L,
     @SerialName("unspent_note_count") val unspentNoteCount: Int = 0,
     @SerialName("soft_balance_cap_grains") val softBalanceCapGrains: Long = EcashConstants.DEFAULT_SOFT_BALANCE_CAP_GRAINS,
 ) {
@@ -115,18 +117,53 @@ data class EcashPendingMeltDto(
 }
 
 @Serializable
+data class EcashPendingSendDto(
+    @SerialName("request_id") val requestId: String,
+    @SerialName("fed_id") val fedId: String,
+    @SerialName("amount_grains") val amountGrains: Long,
+    @SerialName("fee_grains") val feeGrains: Long = 0L,
+    @SerialName("change_grains") val changeGrains: Long = 0L,
+    val memo: String = "",
+)
+
+@Serializable
+data class EcashSentTokenDto(
+    val id: String,
+    @SerialName("fed_id") val fedId: String,
+    @SerialName("tree_id") val treeId: Int,
+    @SerialName("leaf_index") val leafIndex: Int,
+    @SerialName("amount_grains") val amountGrains: Long,
+    @SerialName("fee_grains") val feeGrains: Long = 0L,
+    val memo: String = "",
+    val token: String,
+    @SerialName("created_unix") val createdUnix: Long = 0L,
+    val state: String = "UNCLAIMED",
+    @SerialName("has_lock_descriptor") val hasLockDescriptor: Boolean = false,
+) {
+    val isUnclaimed: Boolean get() = state.equals("UNCLAIMED", ignoreCase = true)
+    val isClaimed: Boolean get() = state.equals("CLAIMED", ignoreCase = true)
+    val isReclaimed: Boolean get() = state.equals("RECLAIMED", ignoreCase = true)
+    val isTerminal: Boolean get() = isClaimed || isReclaimed
+}
+
+@Serializable
 data class EcashSnapshotDto(
     val network: String = "mainnet",
     @SerialName("sqisign_pubkey_hex") val sqisignPubkeyHex: String = "",
     @SerialName("default_soft_balance_cap_grains") val defaultSoftBalanceCapGrains: Long = EcashConstants.DEFAULT_SOFT_BALANCE_CAP_GRAINS,
     @SerialName("total_unspent_grains") val totalUnspentGrains: Long = 0L,
+    @SerialName("total_pending_send_grains") val totalPendingSendGrains: Long = 0L,
     @SerialName("total_pending_melt_grains") val totalPendingMeltGrains: Long = 0L,
     @SerialName("total_pending_change_grains") val totalPendingChangeGrains: Long = 0L,
     @SerialName("total_pending_withdrawal_grains") val totalPendingWithdrawalGrains: Long = 0L,
+    @SerialName("total_unclaimed_sent_grains") val totalUnclaimedSentGrains: Long = 0L,
+    @SerialName("pending_receive_count") val pendingReceiveCount: Int = 0,
     val federations: List<EcashFederationDto> = emptyList(),
     val notes: List<EcashNoteDto> = emptyList(),
     @SerialName("pending_mint_quotes") val pendingMintQuotes: List<EcashMintQuoteDto> = emptyList(),
     @SerialName("pending_melts") val pendingMelts: List<EcashPendingMeltDto> = emptyList(),
+    @SerialName("pending_sends") val pendingSends: List<EcashPendingSendDto> = emptyList(),
+    @SerialName("sent_tokens") val sentTokens: List<EcashSentTokenDto> = emptyList(),
 )
 
 @Serializable
@@ -139,8 +176,10 @@ data class EcashJoinResultDto(
 data class EcashSyncFederationResultDto(
     @SerialName("federation_id") val federationId: String,
     @SerialName("updated_notes") val updatedNotes: Int = 0,
+    @SerialName("updated_sent_tokens") val updatedSentTokens: Int = 0,
     @SerialName("polled_mint_quotes") val polledMintQuotes: Int = 0,
     @SerialName("polled_melts") val polledMelts: Int = 0,
+    @SerialName("recovered_pending_count") val recoveredPendingCount: Int = 0,
     val snapshot: EcashSnapshotDto,
 )
 
@@ -162,6 +201,7 @@ data class EcashMintClaimResultDto(
 
 @Serializable
 data class EcashSendResultDto(
+    @SerialName("sent_id") val sentId: String = "",
     val token: String,
     @SerialName("amount_grains") val amountGrains: Long,
     @SerialName("fee_grains") val feeGrains: Long,
@@ -177,6 +217,38 @@ data class EcashReceiveResultDto(
     @SerialName("leaf_index") val leafIndex: Int,
     val snapshot: EcashSnapshotDto,
 )
+
+@Serializable
+data class EcashReclaimResultDto(
+    @SerialName("fed_id") val fedId: String,
+    @SerialName("sent_id") val sentId: String,
+    @SerialName("amount_grains") val amountGrains: Long,
+    @SerialName("tree_id") val treeId: Int,
+    @SerialName("leaf_index") val leafIndex: Int,
+    val snapshot: EcashSnapshotDto,
+)
+
+@Serializable
+data class EcashRecoveredSendDto(
+    @SerialName("sent_id") val sentId: String = "",
+    val token: String = "",
+    @SerialName("amount_grains") val amountGrains: Long = 0L,
+    @SerialName("fee_grains") val feeGrains: Long = 0L,
+    @SerialName("change_grains") val changeGrains: Long = 0L,
+)
+
+@Serializable
+data class EcashRecoverPendingResultDto(
+    @SerialName("recovered_sends") val recoveredSends: List<EcashRecoveredSendDto> = emptyList(),
+    @SerialName("recovered_mints") val recoveredMints: List<String> = emptyList(),
+    @SerialName("recovered_receives") val recoveredReceives: List<String> = emptyList(),
+    @SerialName("recovered_melts") val recoveredMelts: List<String> = emptyList(),
+    val errors: List<String> = emptyList(),
+    val snapshot: EcashSnapshotDto,
+) {
+    val totalRecoveredCount: Int
+        get() = recoveredSends.size + recoveredMints.size + recoveredReceives.size + recoveredMelts.size
+}
 
 @Serializable
 data class EcashMeltSubmitResultDto(
@@ -213,6 +285,8 @@ data class EcashRestoreResultDto(
     @SerialName("total_hints_found") val totalHintsFound: Int = 0,
     @SerialName("unspent_notes_restored") val unspentNotesRestored: Int = 0,
     @SerialName("restored_balance_grains") val restoredBalanceGrains: Long = 0L,
+    @SerialName("unclaimed_sent_tokens_restored") val unclaimedSentTokensRestored: Int = 0,
+    @SerialName("unclaimed_sent_grains") val unclaimedSentGrains: Long = 0L,
     val snapshot: EcashSnapshotDto,
 )
 
@@ -254,5 +328,6 @@ data class EcashActivityRecord(
     val memo: String = "",
     @SerialName("timestamp_ms") val timestampEpochMs: Long = 0L,
     val backfilled: Boolean = false,
+    @SerialName("sent_id") val sentId: String? = null,
 )
 

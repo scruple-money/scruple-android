@@ -16,12 +16,16 @@ import com.scruple.wallet.ecash.EcashMigrateResultDto
 import com.scruple.wallet.ecash.EcashMintClaimResultDto
 import com.scruple.wallet.ecash.EcashMintQuoteResultDto
 import com.scruple.wallet.ecash.EcashReceiveResultDto
+import com.scruple.wallet.ecash.EcashReclaimResultDto
+import com.scruple.wallet.ecash.EcashRecoverPendingResultDto
 import com.scruple.wallet.ecash.EcashRestoreResultDto
 import com.scruple.wallet.ecash.EcashSendResultDto
+import com.scruple.wallet.ecash.EcashSentTokenDto
 import com.scruple.wallet.ecash.EcashSnapshotDto
 import com.scruple.wallet.ecash.EcashSyncFederationResultDto
 import com.scruple.wallet.ecash.EcashTokenPreviewDto
 import com.scruple.wallet.ecash.NativeEcashBackend
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -57,6 +61,24 @@ data class EcashRepoState(
     val activeFederation
         get() = snapshot.federations.firstOrNull { it.federationId == selectedFederationId }
             ?: snapshot.federations.firstOrNull()
+
+    /**
+     * True when the eCash wallet has any in-flight write-ahead operation (interrupted send,
+     * interrupted receive, non-terminal withdrawal, or non-terminal deposit quote) that
+     * [EcashRepository.recoverPending] should resume/reconcile on session open.
+     */
+    val hasPendingOperations: Boolean
+        get() = snapshot.pendingSends.isNotEmpty() ||
+            snapshot.pendingReceiveCount > 0 ||
+            snapshot.pendingMelts.any { !it.isTerminal } ||
+            snapshot.pendingMintQuotes.any { !it.isTerminal }
+
+    /**
+     * [activityHistory] filtered to exclude any legacy `SENT` records already represented by
+     * [EcashSnapshotDto.sentTokens], preventing duplicate "Sent eCash" entries in activity feeds.
+     */
+    val nonDuplicateActivityHistory: List<EcashActivityRecord>
+        get() = EcashRepository.filterNonDuplicateActivity(activityHistory, snapshot.sentTokens)
 }
 
 /**
@@ -394,17 +416,24 @@ class EcashRepository(
         require(amountGrains > 0L) { "Enter a valid amount" }
         val trimmedMemo = memo.trim()
         val res = withContext(ioDispatcher) { backend.send(fedIdHex, amountGrains, trimmedMemo) }
-        val record = EcashActivityRecord(
-            id = "send_${UUID.randomUUID().toString().replace("-", "").take(12)}",
-            kind = "SENT",
-            fedId = fedIdHex,
-            amountGrains = res.amountGrains,
-            feeGrains = res.feeGrains,
-            memo = trimmedMemo,
-            timestampEpochMs = clockEpochMs(),
-        )
-        val updatedActivity = withContext(ioDispatcher) { appendAndSaveActivity(record) }
-        applySnapshotLocked(res.snapshot, activityOverride = updatedActivity, markSynced = true)
+        val trackedInOutbox = res.sentId.isNotBlank() &&
+            res.snapshot.sentTokens.any { it.id == res.sentId }
+        if (trackedInOutbox) {
+            applySnapshotLocked(res.snapshot, markSynced = true)
+        } else {
+            val record = EcashActivityRecord(
+                id = "send_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                kind = "SENT",
+                fedId = fedIdHex,
+                amountGrains = res.amountGrains,
+                feeGrains = res.feeGrains,
+                memo = trimmedMemo,
+                timestampEpochMs = clockEpochMs(),
+                sentId = res.sentId.ifBlank { null },
+            )
+            val updatedActivity = withContext(ioDispatcher) { appendAndSaveActivity(record) }
+            applySnapshotLocked(res.snapshot, activityOverride = updatedActivity, markSynced = true)
+        }
         res
     }
 
@@ -482,6 +511,91 @@ class EcashRepository(
         val res = withContext(ioDispatcher) { backend.migrateRetiredNotes(fedIdHex) }
         applySnapshotLocked(res.snapshot, markSynced = true)
         res
+    }
+
+    /**
+     * Resume and reconcile all interrupted write-ahead eCash operations (interrupted sends,
+     * receives, melts, and paid deposits). Interrupted sends that completed on the mint are
+     * persisted into [EcashSnapshotDto.sentTokens] so they can be shared or reclaimed anytime.
+     */
+    suspend fun recoverPending(): Result<EcashRecoverPendingResultDto> =
+        runBusyOperation("Recovering pending eCash…") {
+            val res = withContext(ioDispatcher) { backend.recoverPending() }
+            applySnapshotLocked(res.snapshot, markSynced = true)
+            res
+        }
+
+    /**
+     * Swap an unclaimed outgoing bearer payment (`sent_tokens`) back into this wallet's spendable
+     * eCash balance. If the recipient already claimed the payment, refreshes the local snapshot so
+     * the status updates to `CLAIMED` before returning the failure.
+     */
+    suspend fun reclaimSentToken(
+        sentId: String,
+    ): Result<EcashReclaimResultDto> = runBusyOperation("Reclaiming eCash to your balance…") {
+        val trimmedId = sentId.trim()
+        require(trimmedId.isNotEmpty()) { "Invalid sent payment reference" }
+        try {
+            val res = withContext(ioDispatcher) { backend.reclaimSentToken(trimmedId) }
+            applySnapshotLocked(res.snapshot, selectFedId = res.fedId, markSynced = true)
+            res
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            // If the SDK detected the recipient already claimed the token and updated state to
+            // CLAIMED on disk before returning an error, pull the fresh snapshot immediately.
+            runCatching { withContext(ioDispatcher) { backend.getSnapshot() } }
+                .getOrNull()
+                ?.let { freshSnap -> applySnapshotLocked(freshSnap, markSynced = true) }
+            throw err
+        }
+    }
+
+    /**
+     * Dismiss a terminal (`CLAIMED` or `RECLAIMED`) sent payment record from the local outbox.
+     * Unclaimed sent tokens cannot be dismissed until claimed or reclaimed.
+     */
+    suspend fun dismissSentToken(
+        sentId: String,
+    ): Result<EcashSnapshotDto> = runBusyOperation("Removing payment from history…") {
+        val trimmedId = sentId.trim()
+        require(trimmedId.isNotEmpty()) { "Invalid sent payment reference" }
+        val snap = withContext(ioDispatcher) { backend.dismissSentToken(trimmedId) }
+        val filteredActivity = _state.value.activityHistory.filterNot {
+            it.sentId != null && it.sentId == trimmedId
+        }
+        if (filteredActivity.size != _state.value.activityHistory.size) {
+            withContext(ioDispatcher) {
+                openWalletDir?.let { dir -> saveActivityFile(activityFile(dir), filteredActivity) }
+            }
+        }
+        applySnapshotLocked(snap, activityOverride = filteredActivity)
+        snap
+    }
+
+    /**
+     * Export the active eCash wallet's 24-word BIP-39 recovery phrase strictly for wallets that
+     * do NOT share the main on-chain wallet seed (`!state.usesSharedWalletSeed`).
+     *
+     * Never persisted in [EcashRepoState], snapshots, or logs.
+     */
+    suspend fun exportMnemonic(): Result<String> = mutex.withLock {
+        val cur = _state.value
+        if (!cur.isAvailable) {
+            return@withLock Result.failure(IllegalStateException("Native eCash engine is unavailable"))
+        }
+        if (!cur.isReady) {
+            return@withLock Result.failure(IllegalStateException("Unlock a Scruple wallet to export eCash backup phrase"))
+        }
+        if (cur.usesSharedWalletSeed) {
+            return@withLock Result.failure(
+                IllegalStateException("eCash already uses your main wallet recovery phrase"),
+            )
+        }
+        runCatchingCancelSafe {
+            val phrase = withContext(ioDispatcher) { backend.exportMnemonic().trim() }
+            check(phrase.isNotEmpty()) { "eCash backup phrase is unavailable" }
+            phrase
+        }
     }
 
     private suspend fun <T> runBusyOperation(
@@ -614,6 +728,11 @@ class EcashRepository(
                 .map { it.creditedGrains.takeIf { c -> c > 0L } ?: it.amountGrains }
                 .toMutableList()
 
+            val trackedSentAmounts = snap.sentTokens
+                .filter { it.fedId == fed.federationId }
+                .map { it.amountGrains }
+                .toMutableList()
+
             val swapFee = fed.swapFeeGrains
             for (i in fedNotes.indices) {
                 val cur = fedNotes[i]
@@ -637,6 +756,12 @@ class EcashRepository(
                 }
 
                 val sentGrains = (diff - swapFee).coerceAtLeast(1L)
+                // Skip if already represented in the canonical `sent_tokens` outbox
+                val sentMatchIdx = trackedSentAmounts.indexOfFirst { it == sentGrains }
+                if (sentMatchIdx >= 0) {
+                    trackedSentAmounts.removeAt(sentMatchIdx)
+                    continue
+                }
                 reconstructed.add(
                     EcashActivityRecord(
                         id = "backfill_${cur.id}",
@@ -713,6 +838,64 @@ class EcashRepository(
 
         fun looksLikeEcashToken(raw: String): Boolean =
             normalizeEcashTokenInput(raw).startsWith(EcashConstants.TOKEN_PREFIX)
+
+        /**
+         * Filters legacy/received `activity.json` records against the canonical `sent_tokens`
+         * outbox so Sent eCash rows are never duplicated while preserving RECEIVED rows and
+         * pre-upgrade historical SENT rows that have no outbox entry.
+         */
+        fun filterNonDuplicateActivity(
+            activityHistory: List<EcashActivityRecord>,
+            sentTokens: List<EcashSentTokenDto>,
+        ): List<EcashActivityRecord> {
+            if (activityHistory.isEmpty() || sentTokens.isEmpty()) return activityHistory
+            val sentById = sentTokens.associateBy { it.id }
+            val consumedIndices = HashSet<Int>()
+            val indexById = sentTokens.withIndex().associate { (idx, st) -> st.id to idx }
+
+            // Pass 1: reserve exact `sentId` matches first so they never shadow heuristic matches.
+            val exactDroppedRecordIndices = HashSet<Int>()
+            activityHistory.forEachIndexed { recIdx, rec ->
+                if (rec.kind.equals("SENT", ignoreCase = true)) {
+                    val sid = rec.sentId
+                    if (sid != null && sentById.containsKey(sid)) {
+                        exactDroppedRecordIndices.add(recIdx)
+                        indexById[sid]?.let { consumedIndices.add(it) }
+                    }
+                }
+            }
+
+            // Pass 2: keep all non-SENT records and any legacy SENT record without a 1-to-1 match.
+            val result = ArrayList<EcashActivityRecord>(activityHistory.size)
+            activityHistory.forEachIndexed { recIdx, rec ->
+                if (recIdx in exactDroppedRecordIndices) return@forEachIndexed
+                if (!rec.kind.equals("SENT", ignoreCase = true)) {
+                    result.add(rec)
+                    return@forEachIndexed
+                }
+                val matchIdx = sentTokens.indices.firstOrNull { idx ->
+                    if (idx in consumedIndices) return@firstOrNull false
+                    val st = sentTokens[idx]
+                    if (!st.fedId.equals(rec.fedId, ignoreCase = true)) return@firstOrNull false
+                    if (st.amountGrains != rec.amountGrains) return@firstOrNull false
+                    if (rec.backfilled) return@firstOrNull true
+                    val recSec = rec.timestampEpochMs / 1_000L
+                    if (st.createdUnix > 0L && recSec > 0L) {
+                        st.memo.trim() == rec.memo.trim() && abs(recSec - st.createdUnix) <= 120L
+                    } else {
+                        // One side lacks timestamp (e.g. BIP-39 restored sent token); allow blank
+                        // memo on the restored record, otherwise require memo agreement.
+                        st.memo.isBlank() || st.memo.trim() == rec.memo.trim()
+                    }
+                }
+                if (matchIdx != null) {
+                    consumedIndices.add(matchIdx)
+                } else {
+                    result.add(rec)
+                }
+            }
+            return result
+        }
     }
 }
 
