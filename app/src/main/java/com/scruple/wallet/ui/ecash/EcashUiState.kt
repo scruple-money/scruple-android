@@ -20,6 +20,8 @@ enum class EcashSheetMode {
     MINT,
     MELT,
     FEDERATION_DETAIL,
+    SENT_TOKEN_DETAIL,
+    BACKUP_MNEMONIC,
 }
 
 data class EcashFederationItemUi(
@@ -48,9 +50,11 @@ data class EcashFederationItemUi(
     val meltBatchIntervalSecs: Long,
     val epochId: Long,
     val unspentGrains: Long,
+    val pendingSendGrains: Long = 0L,
     val pendingMeltGrains: Long,
     val pendingChangeGrains: Long = 0L,
     val pendingWithdrawalGrains: Long = 0L,
+    val unclaimedSentGrains: Long = 0L,
     val unspentNoteCount: Int,
     val softBalanceCapGrains: Long,
     val isSelected: Boolean,
@@ -162,6 +166,66 @@ data class EcashNoteItemUi(
         }
 }
 
+data class EcashPendingSendItemUi(
+    val requestId: String,
+    val fedId: String,
+    val fedDisplayName: String,
+    val amountGrains: Long,
+    val feeGrains: Long = 0L,
+    val changeGrains: Long = 0L,
+    val memo: String = "",
+)
+
+data class EcashSentTokenItemUi(
+    val id: String,
+    val fedId: String,
+    val fedDisplayName: String,
+    val treeId: Int,
+    val leafIndex: Int,
+    val amountGrains: Long,
+    val feeGrains: Long = 0L,
+    val memo: String = "",
+    val token: String,
+    val createdUnix: Long = 0L,
+    val createdLabel: String = "Earlier",
+    val state: String = "UNCLAIMED",
+    val hasLockDescriptor: Boolean = false,
+) {
+    val isUnclaimed: Boolean get() = state.equals("UNCLAIMED", ignoreCase = true)
+    val isClaimed: Boolean get() = state.equals("CLAIMED", ignoreCase = true)
+    val isReclaimed: Boolean get() = state.equals("RECLAIMED", ignoreCase = true)
+    val isTerminal: Boolean get() = isClaimed || isReclaimed
+
+    val displayStatus: String
+        get() = when (state.uppercase()) {
+            "UNCLAIMED" -> "Unclaimed"
+            "CLAIMED" -> "Claimed"
+            "RECLAIMED" -> "Reclaimed"
+            else -> state
+        }
+
+    val tone: StatusTone
+        get() = when (state.uppercase()) {
+            "UNCLAIMED" -> StatusTone.WARNING
+            "CLAIMED" -> StatusTone.POSITIVE
+            "RECLAIMED" -> StatusTone.PRIMARY
+            else -> StatusTone.MUTED
+        }
+}
+
+data class EcashSentTokenDetailUiState(
+    val sentId: String? = null,
+    val isWorking: Boolean = false,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+)
+
+data class EcashBackupMnemonicUiState(
+    val words: List<String> = emptyList(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+)
+
 data class EcashJoinFormUiState(
     val urlsInput: String = "",
     val softCapXslInput: String = "100",
@@ -175,11 +239,13 @@ data class EcashSendFormUiState(
     val selectedFedId: String? = null,
     val amountInput: String = "",
     val memoInput: String = "",
+    val generatedSentId: String? = null,
     val generatedToken: String? = null,
     val generatedAmountGrains: Long = 0L,
     val generatedFeeGrains: Long = 0L,
     val generatedChangeGrains: Long = 0L,
     val isProving: Boolean = false,
+    val isReclaiming: Boolean = false,
     val errorMessage: String? = null,
 )
 
@@ -228,14 +294,18 @@ data class EcashUiState(
     val usesSharedWalletSeed: Boolean = true,
     val sqisignPubkeyHex: String = "",
     val totalUnspentGrains: Long = 0L,
+    val totalPendingSendGrains: Long = 0L,
     val totalPendingMeltGrains: Long = 0L,
     val totalPendingChangeGrains: Long = 0L,
     val totalPendingWithdrawalGrains: Long = 0L,
+    val totalUnclaimedSentGrains: Long = 0L,
     val totalUnspentNoteCount: Int = 0,
     val federations: List<EcashFederationItemUi> = emptyList(),
     val selectedFederationId: String? = null,
     val mintQuotes: List<EcashMintQuoteItemUi> = emptyList(),
     val melts: List<EcashMeltItemUi> = emptyList(),
+    val pendingSends: List<EcashPendingSendItemUi> = emptyList(),
+    val sentTokens: List<EcashSentTokenItemUi> = emptyList(),
     val notes: List<EcashNoteItemUi> = emptyList(),
     val activity: List<EcashActivityItemUi> = emptyList(),
     val activeSheet: EcashSheetMode = EcashSheetMode.NONE,
@@ -245,6 +315,8 @@ data class EcashUiState(
     val mintForm: EcashMintFormUiState = EcashMintFormUiState(),
     val meltForm: EcashMeltFormUiState = EcashMeltFormUiState(),
     val fedDetail: EcashFedDetailUiState = EcashFedDetailUiState(),
+    val sentTokenDetail: EcashSentTokenDetailUiState = EcashSentTokenDetailUiState(),
+    val backupMnemonic: EcashBackupMnemonicUiState = EcashBackupMnemonicUiState(),
     val removeFederationTargetId: String? = null,
     val bannerMessage: String? = null,
     val bannerIsError: Boolean = false,
@@ -255,6 +327,9 @@ data class EcashUiState(
 
     val removeFederationTarget: EcashFederationItemUi?
         get() = federations.firstOrNull { it.federationId == removeFederationTargetId }
+
+    val selectedSentToken: EcashSentTokenItemUi?
+        get() = sentTokens.firstOrNull { it.id == sentTokenDetail.sentId }
 }
 
 interface EcashActions {
@@ -318,6 +393,14 @@ interface EcashActions {
     fun onRequestRemoveFederation(fedId: String) {}
     fun onDismissRemoveFederation() {}
     fun onConfirmRemoveFederation() {}
+
+    // Sent token outbox, pending recovery & separate eCash backup
+    fun onOpenSentTokenDetail(sentId: String) {}
+    fun onCheckSentTokenStatus(fedId: String) {}
+    fun onReclaimSentToken(sentId: String) {}
+    fun onDismissSentTokenRecord(sentId: String) {}
+    fun onRecoverPending() {}
+    fun onOpenBackupMnemonic() {}
 
     object NoOp : EcashActions
 }

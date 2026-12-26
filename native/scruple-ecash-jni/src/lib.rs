@@ -12,8 +12,8 @@ use scruple_cash_core::{
     MintQuoteState, Network, TokenV1, BEARER_LOCK_HASH,
 };
 use scruple_cash_wallet::{
-    FederationBalance, MeltSubmission, RestoreSummary, SendResult, Wallet, WalletError,
-    WalletNoteState, WalletStore,
+    FederationBalance, MeltSubmission, RecoverySummary, RestoreSummary, SendResult,
+    SentTokenState, Wallet, WalletError, WalletNoteState, WalletStore,
 };
 
 fn format_wallet_error(err: &WalletError) -> String {
@@ -123,6 +123,14 @@ fn parse_melt_speed(raw: &str) -> Result<MeltSpeed, String> {
     }
 }
 
+fn sent_token_state_str(state: SentTokenState) -> &'static str {
+    match state {
+        SentTokenState::Unclaimed => "UNCLAIMED",
+        SentTokenState::ClaimedByRecipient => "CLAIMED",
+        SentTokenState::ReclaimedBySelf => "RECLAIMED",
+    }
+}
+
 #[derive(Serialize)]
 struct FederationSnapshotDto {
     federation_id: String,
@@ -151,9 +159,11 @@ struct FederationSnapshotDto {
     epoch_id: u64,
     epoch_timestamp: u64,
     unspent_grains: u64,
+    pending_send_grains: u64,
     pending_melt_grains: u64,
     pending_change_grains: u64,
     pending_withdrawal_grains: u64,
+    unclaimed_sent_grains: u64,
     unspent_note_count: usize,
     soft_balance_cap_grains: u64,
 }
@@ -200,18 +210,48 @@ struct PendingMeltDto {
 }
 
 #[derive(Serialize)]
+struct PendingSendDto {
+    request_id: String,
+    fed_id: String,
+    amount_grains: u64,
+    fee_grains: u64,
+    change_grains: u64,
+    memo: String,
+}
+
+#[derive(Serialize)]
+struct SentTokenDto {
+    id: String,
+    fed_id: String,
+    tree_id: u32,
+    leaf_index: u32,
+    amount_grains: u64,
+    fee_grains: u64,
+    memo: String,
+    token: String,
+    created_unix: u64,
+    state: String,
+    has_lock_descriptor: bool,
+}
+
+#[derive(Serialize)]
 struct EcashSnapshotDto {
     network: String,
     sqisign_pubkey_hex: String,
     default_soft_balance_cap_grains: u64,
     total_unspent_grains: u64,
+    total_pending_send_grains: u64,
     total_pending_melt_grains: u64,
     total_pending_change_grains: u64,
     total_pending_withdrawal_grains: u64,
+    total_unclaimed_sent_grains: u64,
+    pending_receive_count: usize,
     federations: Vec<FederationSnapshotDto>,
     notes: Vec<NoteSummaryDto>,
     pending_mint_quotes: Vec<MintQuoteDto>,
     pending_melts: Vec<PendingMeltDto>,
+    pending_sends: Vec<PendingSendDto>,
+    sent_tokens: Vec<SentTokenDto>,
 }
 
 #[derive(Serialize)]
@@ -224,8 +264,10 @@ struct JoinResultDto {
 struct SyncFederationResultDto {
     federation_id: String,
     updated_notes: usize,
+    updated_sent_tokens: usize,
     polled_mint_quotes: usize,
     polled_melts: usize,
+    recovered_pending_count: usize,
     snapshot: EcashSnapshotDto,
 }
 
@@ -247,6 +289,7 @@ struct MintClaimResultDto {
 
 #[derive(Serialize)]
 struct SendResultDto {
+    sent_id: String,
     token: String,
     amount_grains: u64,
     fee_grains: u64,
@@ -260,6 +303,35 @@ struct ReceiveResultDto {
     amount_grains: u64,
     tree_id: u32,
     leaf_index: u32,
+    snapshot: EcashSnapshotDto,
+}
+
+#[derive(Serialize)]
+struct ReclaimResultDto {
+    fed_id: String,
+    sent_id: String,
+    amount_grains: u64,
+    tree_id: u32,
+    leaf_index: u32,
+    snapshot: EcashSnapshotDto,
+}
+
+#[derive(Serialize)]
+struct RecoveredSendDto {
+    sent_id: String,
+    token: String,
+    amount_grains: u64,
+    fee_grains: u64,
+    change_grains: u64,
+}
+
+#[derive(Serialize)]
+struct RecoverPendingResultDto {
+    recovered_sends: Vec<RecoveredSendDto>,
+    recovered_mints: Vec<String>,
+    recovered_receives: Vec<String>,
+    recovered_melts: Vec<String>,
+    errors: Vec<String>,
     snapshot: EcashSnapshotDto,
 }
 
@@ -298,6 +370,8 @@ struct RestoreResultDto {
     total_hints_found: usize,
     unspent_notes_restored: usize,
     restored_balance_grains: u64,
+    unclaimed_sent_tokens_restored: usize,
+    unclaimed_sent_grains: u64,
     snapshot: EcashSnapshotDto,
 }
 
@@ -345,16 +419,20 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
         .collect();
 
     let mut total_unspent: u64 = 0;
+    let mut total_pending_send: u64 = 0;
     let mut total_pending_melt: u64 = 0;
     let mut total_pending_change: u64 = 0;
     let mut total_pending_withdrawal: u64 = 0;
+    let mut total_unclaimed_sent: u64 = 0;
     let mut federations = Vec::with_capacity(data.federations.len());
 
     for (fed_hex, rec) in &data.federations {
         let info = &rec.info;
         let bal = bal_by_fed.get(fed_hex.as_str());
         let unspent_grains = bal.map(|b| b.unspent_grains).unwrap_or(0);
+        let pending_send_grains = bal.map(|b| b.pending_send_grains).unwrap_or(0);
         let pending_melt_grains = bal.map(|b| b.pending_melt_grains).unwrap_or(0);
+        let unclaimed_sent_grains = bal.map(|b| b.unclaimed_sent_grains).unwrap_or(0);
         let unspent_note_count = bal.map(|b| b.unspent_note_count).unwrap_or(0);
 
         let mut fed_pending_change: u64 = 0;
@@ -376,9 +454,11 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
         }
 
         total_unspent = total_unspent.saturating_add(unspent_grains);
+        total_pending_send = total_pending_send.saturating_add(pending_send_grains);
         total_pending_melt = total_pending_melt.saturating_add(pending_melt_grains);
         total_pending_change = total_pending_change.saturating_add(fed_pending_change);
         total_pending_withdrawal = total_pending_withdrawal.saturating_add(fed_pending_withdrawal);
+        total_unclaimed_sent = total_unclaimed_sent.saturating_add(unclaimed_sent_grains);
 
         let active_tree_id = info.trees.active_tree_id;
         let mut retired_unspent_note_count = 0usize;
@@ -434,9 +514,11 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
             epoch_id: info.epoch_id,
             epoch_timestamp: info.epoch_timestamp,
             unspent_grains,
+            pending_send_grains,
             pending_melt_grains,
             pending_change_grains: fed_pending_change,
             pending_withdrawal_grains: fed_pending_withdrawal,
+            unclaimed_sent_grains,
             unspent_note_count,
             soft_balance_cap_grains: rec.soft_balance_cap_grains,
         });
@@ -511,18 +593,55 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
         .collect();
     pending_melts.reverse();
 
+    let mut pending_sends: Vec<PendingSendDto> = data
+        .pending_sends
+        .values()
+        .map(|rec| PendingSendDto {
+            request_id: rec.request_id.clone(),
+            fed_id: hex::encode(rec.fed_id),
+            amount_grains: rec.recipient_amount,
+            fee_grains: rec.fee_grains,
+            change_grains: rec.change_amount,
+            memo: rec.memo.clone(),
+        })
+        .collect();
+    pending_sends.reverse();
+
+    let sent_tokens: Vec<SentTokenDto> = wallet
+        .sent_tokens(None)
+        .into_iter()
+        .map(|rec| SentTokenDto {
+            id: rec.id,
+            fed_id: hex::encode(rec.fed_id),
+            tree_id: rec.tree_id,
+            leaf_index: rec.leaf_index,
+            amount_grains: rec.amount_grains,
+            fee_grains: rec.fee_grains,
+            memo: rec.memo,
+            token: rec.token,
+            created_unix: rec.created_unix,
+            state: sent_token_state_str(rec.state).to_string(),
+            has_lock_descriptor: rec.has_lock_descriptor,
+        })
+        .collect();
+
     EcashSnapshotDto {
         network: data.network.to_string(),
         sqisign_pubkey_hex: hex::encode(wallet.sqisign_pubkey()),
         default_soft_balance_cap_grains: data.default_soft_balance_cap_grains,
         total_unspent_grains: total_unspent,
+        total_pending_send_grains: total_pending_send,
         total_pending_melt_grains: total_pending_melt,
         total_pending_change_grains: total_pending_change,
         total_pending_withdrawal_grains: total_pending_withdrawal,
+        total_unclaimed_sent_grains: total_unclaimed_sent,
+        pending_receive_count: data.pending_receives.len(),
         federations,
         notes,
         pending_mint_quotes,
         pending_melts,
+        pending_sends,
+        sent_tokens,
     }
 }
 
@@ -806,9 +925,19 @@ fn remove_federation_in_wallet(
         .retain(|k, _| !k.to_ascii_lowercase().starts_with(&fed_prefix));
     let removed_receives = receives_before - data.pending_receives.len();
 
+    let sent_tokens_before = data.sent_tokens.len();
+    data.sent_tokens.retain(|_, r| r.fed_id != fed_id);
+    let removed_sent_tokens = sent_tokens_before - data.sent_tokens.len();
+
+    let recent_issued_before = data.recent_issued_mint_quotes.len();
+    data.recent_issued_mint_quotes
+        .retain(|_, r| r.fed_id != fed_id);
+    let removed_recent_issued = recent_issued_before - data.recent_issued_mint_quotes.len();
+
     // Note: intentionally preserve `data.counters` (monotonic HD derivation counters per
-    // (fed_id, tree_id)) and `data.mint_claim_counters` (monotonic per-federation SQIsign
-    // mint claim key counters) so re-joining the same mint later never reuses derived keys.
+    // (fed_id, tree_id)), `data.send_counters` (monotonic outgoing sent-token counters),
+    // and `data.mint_claim_counters` (monotonic per-federation SQIsign mint claim key
+    // counters) so re-joining the same mint later never reuses derived keys.
 
     if !removed_fed
         && removed_notes == 0
@@ -816,6 +945,8 @@ fn remove_federation_in_wallet(
         && removed_sends == 0
         && removed_melts == 0
         && removed_receives == 0
+        && removed_sent_tokens == 0
+        && removed_recent_issued == 0
     {
         return Err(format!("mint '{fed_hex}' is not connected"));
     }
@@ -890,10 +1021,27 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeSyncFeder
         let rt = runtime()?;
         with_active_wallet(|w| {
             rt.block_on(w.sync_federation(&fed_id))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format_wallet_error(&e))?;
+
+            // Best-effort recovery of interrupted write-ahead ops & late/supplemental mint quotes
+            // before note/sent-token state sync so recovered sends appear immediately.
+            let recovered_pending_count = match rt.block_on(w.recover_pending()) {
+                Ok(rec) => {
+                    rec.recovered_sends.len()
+                        + rec.recovered_mints.len()
+                        + rec.recovered_receives.len()
+                        + rec.recovered_melts.len()
+                }
+                Err(_) => 0,
+            };
+
             let updated_notes = rt
                 .block_on(w.sync_note_states(&fed_id))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format_wallet_error(&e))?;
+
+            let updated_sent_tokens = rt
+                .block_on(w.sync_sent_token_states(&fed_id))
+                .unwrap_or(0);
 
             // Poll non-terminal mint quotes for this federation
             let mint_quote_ids: Vec<String> = w
@@ -940,8 +1088,10 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeSyncFeder
             Ok(SyncFederationResultDto {
                 federation_id: hex::encode(fed_id),
                 updated_notes,
+                updated_sent_tokens,
                 polled_mint_quotes,
                 polled_melts,
+                recovered_pending_count,
                 snapshot: build_snapshot(w),
             })
         })
@@ -1077,8 +1227,14 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeSend(
         with_active_wallet(|w| {
             let send_res: SendResult = rt
                 .block_on(w.send(&fed_id, amount_grains as u64, &memo_str))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format_wallet_error(&e))?;
+            let sent_id = if send_res.sent_id.is_empty() {
+                send_res.swap.request_id.clone()
+            } else {
+                send_res.sent_id
+            };
             Ok(SendResultDto {
+                sent_id,
                 token: send_res.token,
                 amount_grains: send_res.amount_grains,
                 fee_grains: send_res.fee_grains,
@@ -1246,6 +1402,8 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeRestoreFe
                 total_hints_found: summary.total_hints_found,
                 unspent_notes_restored: summary.unspent_notes_restored,
                 restored_balance_grains: summary.restored_balance_grains,
+                unclaimed_sent_tokens_restored: summary.unclaimed_sent_tokens_restored,
+                unclaimed_sent_grains: summary.unclaimed_sent_grains,
                 snapshot: build_snapshot(w),
             })
         })
@@ -1327,6 +1485,149 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeDecodeTok
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeRecoverPending(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<RecoverPendingResultDto, String> {
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let summary: RecoverySummary = rt
+                .block_on(w.recover_pending())
+                .map_err(|e| format_wallet_error(&e))?;
+            let recovered_sends = summary
+                .recovered_sends
+                .into_iter()
+                .map(|s| {
+                    let sent_id = if s.sent_id.is_empty() {
+                        s.swap.request_id.clone()
+                    } else {
+                        s.sent_id
+                    };
+                    RecoveredSendDto {
+                        sent_id,
+                        token: s.token,
+                        amount_grains: s.amount_grains,
+                        fee_grains: s.fee_grains,
+                        change_grains: s.change_grains,
+                    }
+                })
+                .collect();
+            Ok(RecoverPendingResultDto {
+                recovered_sends,
+                recovered_mints: summary.recovered_mints,
+                recovered_receives: summary.recovered_receives,
+                recovered_melts: summary.recovered_melts,
+                errors: summary.errors,
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeRecoverPending"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeRecoverPending");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeReclaimSentToken(
+    mut env: JNIEnv,
+    _class: JClass,
+    sent_id: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<ReclaimResultDto, String> {
+        let raw_id = get_req_string(&mut env, sent_id, "sentId")?;
+        let trimmed = raw_id.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("missing required parameter 'sentId'".to_string());
+        }
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let (note, _swap) = rt
+                .block_on(w.reclaim_sent_token(&trimmed))
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(ReclaimResultDto {
+                fed_id: hex::encode(note.fed_id),
+                sent_id: trimmed,
+                amount_grains: note.amount,
+                tree_id: note.tree_id,
+                leaf_index: note.leaf_index,
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeReclaimSentToken"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeReclaimSentToken");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeDismissSentToken(
+    mut env: JNIEnv,
+    _class: JClass,
+    sent_id: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<EcashSnapshotDto, String> {
+        let raw_id = get_req_string(&mut env, sent_id, "sentId")?;
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err("missing required parameter 'sentId'".to_string());
+        }
+        with_active_wallet(|w| {
+            let _removed = w
+                .dismiss_sent_token(trimmed)
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(build_snapshot(w))
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeDismissSentToken"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeDismissSentToken");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeExportMnemonic(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<String, String> {
+        with_active_wallet(|w| Ok(w.mnemonic().to_string()))
+    }));
+
+    match result {
+        Ok(Ok(phrase)) => match env.new_string(&phrase) {
+            Ok(js) => js.into_raw(),
+            Err(e) => {
+                throw_runtime_exception(&mut env, &format!("failed to allocate JNI string: {e}"));
+                std::ptr::null_mut()
+            }
+        },
+        Ok(Err(err)) => {
+            throw_runtime_exception(&mut env, &err);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeExportMnemonic");
+            std::ptr::null_mut()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1336,7 +1637,7 @@ mod tests {
     };
     use scruple_cash_wallet::{
         FederationRecord, PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote,
-        PendingReceiveMode, PendingReceiveRecord, PendingSendRecord, WalletNote,
+        PendingReceiveMode, PendingReceiveRecord, PendingSendRecord, SentTokenRecord, WalletNote,
     };
 
     fn dummy_fed_record(fed_id: Hash32, url: &str) -> FederationRecord {
@@ -1421,9 +1722,11 @@ mod tests {
             data.federations
                 .insert(fed_b_hex.clone(), dummy_fed_record(fed_b, "https://b.mint"));
 
-            // Advance HD counter and mint claim counter for fed_a to verify monotonicity is preserved after removal
+            // Advance HD counter, send counter, and mint claim counter for fed_a to verify monotonicity is preserved after removal
             assert_eq!(data.counters.allocate_next(&fed_a, 0).unwrap(), 0);
             assert_eq!(data.counters.allocate_next(&fed_a, 0).unwrap(), 1);
+            assert_eq!(data.send_counters.allocate_next(&fed_a, 0).unwrap(), 0);
+            assert_eq!(data.send_counters.allocate_next(&fed_a, 0).unwrap(), 1);
             data.mint_claim_counters.insert(fed_a_hex.clone(), 7);
 
             // Unspent + pending melt notes on fed_a, and unspent note on fed_b
@@ -1547,6 +1850,7 @@ mod tests {
                     change_counter: None,
                     change_amount: 0,
                     recipient_secret: [0xdd; 32],
+                    recipient_send_counter: Some(0),
                     recipient_amount: 50_000,
                     recipient_lock_desc: None,
                     out_commitments: vec![],
@@ -1554,6 +1858,44 @@ mod tests {
                     recovery_hints: vec![],
                     fee_grains: 1,
                     memo: String::new(),
+                },
+            );
+
+            // Sent tokens on fed_a and fed_b
+            data.sent_tokens.insert(
+                "sent_a".into(),
+                SentTokenRecord {
+                    id: "sent_a".into(),
+                    fed_id: fed_a,
+                    tree_id: 0,
+                    leaf_index: 10,
+                    amount_grains: 75_000,
+                    fee_grains: 1,
+                    memo: "coffee".into(),
+                    token: "scashAsent_a".into(),
+                    nullifier: [0x12; 32],
+                    created_unix: 1_700_000_100,
+                    state: SentTokenState::Unclaimed,
+                    send_counter: Some(1),
+                    has_lock_descriptor: false,
+                },
+            );
+            data.sent_tokens.insert(
+                "sent_b".into(),
+                SentTokenRecord {
+                    id: "sent_b".into(),
+                    fed_id: fed_b,
+                    tree_id: 0,
+                    leaf_index: 11,
+                    amount_grains: 40_000,
+                    fee_grains: 1,
+                    memo: "tea".into(),
+                    token: "scashAsent_b".into(),
+                    nullifier: [0x23; 32],
+                    created_unix: 1_700_000_200,
+                    state: SentTokenState::Unclaimed,
+                    send_counter: Some(0),
+                    has_lock_descriptor: false,
                 },
             );
 
@@ -1599,18 +1941,26 @@ mod tests {
         assert_eq!(snap.total_pending_melt_grains, 0);
         assert_eq!(snap.total_pending_change_grains, 0);
         assert_eq!(snap.total_pending_withdrawal_grains, 0);
+        assert_eq!(snap.total_unclaimed_sent_grains, 40_000);
         assert_eq!(snap.notes.len(), 1);
         assert_eq!(snap.notes[0].id, "note_b1");
         assert!(snap.pending_mint_quotes.is_empty());
         assert!(snap.pending_melts.is_empty());
+        assert!(snap.pending_sends.is_empty());
+        assert_eq!(snap.sent_tokens.len(), 1);
+        assert_eq!(snap.sent_tokens[0].id, "sent_b");
+        assert_eq!(snap.pending_receive_count, 1);
 
         // Reopen from disk to confirm atomic persistence & preserved counters
         let reopened = Wallet::open(&dir, Network::Testnet, None).unwrap();
         assert!(!reopened.data().federations.contains_key(&fed_a_hex));
         assert!(reopened.data().federations.contains_key(&fed_b_hex));
         assert!(reopened.data().pending_sends.is_empty());
+        assert_eq!(reopened.data().sent_tokens.len(), 1);
+        assert!(reopened.data().sent_tokens.contains_key("sent_b"));
         assert_eq!(reopened.data().pending_receives.len(), 1);
         assert_eq!(reopened.data().counters.peek(&fed_a, 0), 2);
+        assert_eq!(reopened.data().send_counters.peek(&fed_a, 0), 2);
         assert_eq!(
             reopened.data().mint_claim_counters.get(&fed_a_hex).copied(),
             Some(7)
@@ -1618,6 +1968,164 @@ mod tests {
 
         // Removing again returns an error
         assert!(remove_federation_in_wallet(&mut wallet, fed_a).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_snapshot_exposes_sent_tokens_pending_sends_and_never_leaks_mnemonic() {
+        let unique = format!(
+            "scruple-ecash-snapshot-sent-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let (mut wallet, mnemonic) = Wallet::init(&dir, Network::Testnet, None, None).unwrap();
+        let fed_id: Hash32 = [0x44u8; 32];
+        let fed_hex = hex::encode(fed_id);
+
+        {
+            let data = wallet.data_mut();
+            data.federations
+                .insert(fed_hex.clone(), dummy_fed_record(fed_id, "https://sent.mint"));
+            data.notes.push(WalletNote {
+                id: "note_pending_send".into(),
+                fed_id,
+                tree_id: 0,
+                leaf_index: 0,
+                amount: 100_000,
+                lock_hash: BEARER_LOCK_HASH,
+                lock_desc: None,
+                secret: [0xaa; 32],
+                hd_counter: Some(0),
+                state: WalletNoteState::PendingSend {
+                    request_id: "ps_1".into(),
+                },
+                cached_path: None,
+                cached_anchor_root: None,
+            });
+            data.pending_sends.insert(
+                "ps_1".into(),
+                PendingSendRecord {
+                    request_id: "ps_1".into(),
+                    fed_id,
+                    suite_id: 1,
+                    gateway_url: "https://sent.mint".into(),
+                    in_tree_id: 0,
+                    out_tree_id: 0,
+                    input_note_ids: vec!["note_pending_send".into()],
+                    input_nullifiers: vec![[0x01; 32]],
+                    change_counter: Some(1),
+                    change_amount: 49_999,
+                    recipient_secret: [0xbb; 32],
+                    recipient_send_counter: Some(0),
+                    recipient_amount: 50_000,
+                    recipient_lock_desc: None,
+                    out_commitments: vec![],
+                    bind_digest: [0u8; 32],
+                    recovery_hints: vec![],
+                    fee_grains: 1,
+                    memo: "in-flight".into(),
+                },
+            );
+            data.sent_tokens.insert(
+                "st_old_claimed".into(),
+                SentTokenRecord {
+                    id: "st_old_claimed".into(),
+                    fed_id,
+                    tree_id: 0,
+                    leaf_index: 1,
+                    amount_grains: 25_000,
+                    fee_grains: 1,
+                    memo: "old".into(),
+                    token: "scashAold".into(),
+                    nullifier: [0x11; 32],
+                    created_unix: 1_700_000_100,
+                    state: SentTokenState::ClaimedByRecipient,
+                    send_counter: Some(0),
+                    has_lock_descriptor: false,
+                },
+            );
+            data.sent_tokens.insert(
+                "st_mid_reclaimed".into(),
+                SentTokenRecord {
+                    id: "st_mid_reclaimed".into(),
+                    fed_id,
+                    tree_id: 0,
+                    leaf_index: 2,
+                    amount_grains: 30_000,
+                    fee_grains: 1,
+                    memo: "reclaimed".into(),
+                    token: "scashAmid".into(),
+                    nullifier: [0x22; 32],
+                    created_unix: 1_700_000_200,
+                    state: SentTokenState::ReclaimedBySelf,
+                    send_counter: Some(1),
+                    has_lock_descriptor: false,
+                },
+            );
+            data.sent_tokens.insert(
+                "st_new_unclaimed".into(),
+                SentTokenRecord {
+                    id: "st_new_unclaimed".into(),
+                    fed_id,
+                    tree_id: 0,
+                    leaf_index: 3,
+                    amount_grains: 45_000,
+                    fee_grains: 1,
+                    memo: "latest".into(),
+                    token: "scashAnew".into(),
+                    nullifier: [0x33; 32],
+                    created_unix: 1_700_000_300,
+                    state: SentTokenState::Unclaimed,
+                    send_counter: Some(2),
+                    has_lock_descriptor: true,
+                },
+            );
+        }
+
+        let snap = build_snapshot(&wallet);
+        assert_eq!(snap.total_pending_send_grains, 100_000);
+        assert_eq!(snap.total_unclaimed_sent_grains, 45_000);
+        assert_eq!(snap.federations[0].pending_send_grains, 100_000);
+        assert_eq!(snap.federations[0].unclaimed_sent_grains, 45_000);
+        assert_eq!(snap.pending_sends.len(), 1);
+        assert_eq!(snap.pending_sends[0].request_id, "ps_1");
+        assert_eq!(snap.pending_sends[0].amount_grains, 50_000);
+        assert_eq!(snap.pending_sends[0].change_grains, 49_999);
+        assert_eq!(snap.pending_sends[0].memo, "in-flight");
+
+        // Sent tokens ordered newest first with exact wire state strings
+        let ids_and_states: Vec<(&str, &str, bool)> = snap
+            .sent_tokens
+            .iter()
+            .map(|t| (t.id.as_str(), t.state.as_str(), t.has_lock_descriptor))
+            .collect();
+        assert_eq!(
+            ids_and_states,
+            vec![
+                ("st_new_unclaimed", "UNCLAIMED", true),
+                ("st_mid_reclaimed", "RECLAIMED", false),
+                ("st_old_claimed", "CLAIMED", false),
+            ]
+        );
+
+        // Snapshot JSON must NEVER contain the wallet mnemonic
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains(&mnemonic));
+        assert!(!json.contains("mnemonic"));
+
+        // Dismiss refuses Unclaimed and succeeds for terminal states
+        assert!(wallet.dismiss_sent_token("st_new_unclaimed").is_err());
+        assert_eq!(wallet.dismiss_sent_token("st_old_claimed").unwrap(), true);
+        assert_eq!(wallet.dismiss_sent_token("st_mid_reclaimed").unwrap(), true);
+        assert_eq!(wallet.dismiss_sent_token("st_missing").unwrap(), false);
+        let snap_after = build_snapshot(&wallet);
+        assert_eq!(snap_after.sent_tokens.len(), 1);
+        assert_eq!(snap_after.sent_tokens[0].id, "st_new_unclaimed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,6 +2,7 @@ package com.scruple.wallet.ui.ecash
 
 import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
@@ -28,9 +30,13 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -38,8 +44,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -50,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,10 +99,23 @@ fun EcashActiveSheetHost(
     modifier: Modifier = Modifier,
 ) {
     if (state.activeSheet != EcashSheetMode.NONE) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val dismissLocked by rememberUpdatedState(
+            state.activeSheet == EcashSheetMode.SEND && state.sendForm.isProving,
+        )
+        val sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { target ->
+                !(dismissLocked && target == SheetValue.Hidden)
+            },
+        )
         ModalBottomSheet(
-            onDismissRequest = actions::onDismissSheet,
+            onDismissRequest = {
+                if (!dismissLocked) actions.onDismissSheet()
+            },
             sheetState = sheetState,
+            properties = ModalBottomSheetProperties(
+                shouldDismissOnBackPress = !dismissLocked,
+            ),
             shape = RoundedCornerShape(topStart = ScrupleRadius.sheet, topEnd = ScrupleRadius.sheet),
             containerColor = MaterialTheme.scrupleColors.surfaceElevated,
             contentColor = MaterialTheme.colorScheme.onSurface,
@@ -145,23 +167,92 @@ fun EcashActiveSheetHost(
                         )
                     }
                 }
+                EcashSheetMode.SENT_TOKEN_DETAIL -> {
+                    state.selectedSentToken?.let { sentToken ->
+                        EcashSentTokenDetailSheetContent(
+                            sentToken = sentToken,
+                            detail = state.sentTokenDetail,
+                            onCopyToken = actions::onSendCopyToken,
+                            onShareToken = actions::onSendShareToken,
+                            onCheckStatus = { actions.onCheckSentTokenStatus(sentToken.fedId) },
+                            onReclaim = { actions.onReclaimSentToken(sentToken.id) },
+                            onDismissRecord = { actions.onDismissSentTokenRecord(sentToken.id) },
+                            onClose = actions::onDismissSheet,
+                        )
+                    }
+                }
+                EcashSheetMode.BACKUP_MNEMONIC -> {
+                    EcashBackupMnemonicSheetContent(
+                        backup = state.backupMnemonic,
+                        onClose = actions::onDismissSheet,
+                    )
+                }
                 EcashSheetMode.NONE -> Unit
             }
         }
     }
 
     state.removeFederationTarget?.let { target ->
+        val activeDeposits = state.mintQuotes.filter {
+            it.fedId == target.federationId && !it.isIssued && !it.state.equals("EXPIRED", true)
+        }
+        val activePendingSends = state.pendingSends.filter { it.fedId == target.federationId }
+        val activeUnclaimedSents = state.sentTokens.filter {
+            it.fedId == target.federationId && it.isUnclaimed
+        }
         RemoveMintConfirmDialog(
             mint = target,
-            activeDepositCount = state.mintQuotes.count {
-                it.fedId == target.federationId && !it.isIssued && !it.state.equals("EXPIRED", true)
+            activeDepositCount = activeDeposits.size,
+            activeDepositGrains = activeDeposits.sumOf { q ->
+                q.creditedGrains.takeIf { c -> c > 0L } ?: q.amountGrains
             },
             activeWithdrawalCount = state.melts.count {
                 it.fedId == target.federationId && !it.isTerminal
             },
+            pendingSendCount = activePendingSends.size,
+            pendingSendGrains = activePendingSends.sumOf { it.amountGrains }
+                .takeIf { it > 0L } ?: target.pendingSendGrains,
+            unclaimedSentCount = activeUnclaimedSents.size,
+            unclaimedSentGrains = activeUnclaimedSents.sumOf { it.amountGrains }
+                .takeIf { it > 0L } ?: target.unclaimedSentGrains,
             isBusy = state.isBusy,
             onConfirm = actions::onConfirmRemoveFederation,
             onDismiss = actions::onDismissRemoveFederation,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EcashSentTokenDetailModal(
+    sentToken: EcashSentTokenItemUi,
+    detail: EcashSentTokenDetailUiState,
+    onCopyToken: (String) -> Unit,
+    onShareToken: (String) -> Unit,
+    onCheckStatus: () -> Unit,
+    onReclaim: () -> Unit,
+    onDismissRecord: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = ScrupleRadius.sheet, topEnd = ScrupleRadius.sheet),
+        containerColor = MaterialTheme.scrupleColors.surfaceElevated,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier,
+    ) {
+        EcashSentTokenDetailSheetContent(
+            sentToken = sentToken,
+            detail = detail,
+            onCopyToken = onCopyToken,
+            onShareToken = onShareToken,
+            onCheckStatus = onCheckStatus,
+            onReclaim = onReclaim,
+            onDismissRecord = onDismissRecord,
+            onClose = onDismiss,
         )
     }
 }
@@ -172,6 +263,7 @@ private fun SheetHeader(
     badge: String,
     badgeTone: StatusTone,
     onClose: () -> Unit,
+    closeEnabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -189,11 +281,18 @@ private fun SheetHeader(
             )
             StatusPill(text = badge, tone = badgeTone)
         }
-        IconButton(onClick = onClose) {
+        IconButton(
+            onClick = { if (closeEnabled) onClose() },
+            enabled = closeEnabled,
+        ) {
             Icon(
                 imageVector = Icons.Outlined.Close,
                 contentDescription = "Close",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (closeEnabled) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                },
             )
         }
     }
@@ -204,6 +303,7 @@ private fun MintChipPicker(
     mints: List<EcashFederationItemUi>,
     selectedMintId: String?,
     onSelect: (String) -> Unit,
+    enabled: Boolean = true,
 ) {
     val semantic = MaterialTheme.scrupleColors
     if (mints.size <= 1) return
@@ -222,7 +322,8 @@ private fun MintChipPicker(
             mints.forEach { mint ->
                 val selected = mint.federationId == (selectedMintId ?: mints.firstOrNull()?.federationId)
                 Surface(
-                    onClick = { onSelect(mint.federationId) },
+                    onClick = { if (enabled) onSelect(mint.federationId) },
+                    enabled = enabled,
                     shape = RoundedCornerShape(ScrupleRadius.md),
                     color = if (selected) {
                         MaterialTheme.colorScheme.primary.copy(alpha = ScrupleColors.BadgeTintAlpha)
@@ -435,6 +536,7 @@ private fun EcashSendSheetContent(
             badge = networkLabel,
             badgeTone = networkLabelTone(networkLabel),
             onClose = onClose,
+            closeEnabled = !form.isProving,
         )
 
         if (!form.generatedToken.isNullOrBlank()) {
@@ -442,6 +544,12 @@ private fun EcashSendSheetContent(
                 text = "Payment ready to share",
                 tone = StatusTone.POSITIVE,
                 leadingDot = true,
+            )
+
+            Text(
+                text = "Saved under Unclaimed Payments until claimed — you can view or reclaim anytime.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             QrCodeCard(
@@ -472,6 +580,8 @@ private fun EcashSendSheetContent(
                 }
             }
 
+            SheetErrorCard(form.errorMessage)
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
@@ -481,6 +591,7 @@ private fun EcashSendSheetContent(
                         actions.onSendCopyToken(form.generatedToken)
                         copied = true
                     },
+                    enabled = !form.isReclaiming,
                     shape = CircleShape,
                     modifier = Modifier
                         .weight(1f)
@@ -497,6 +608,7 @@ private fun EcashSendSheetContent(
 
                 OutlinedButton(
                     onClick = { actions.onSendShareToken(form.generatedToken) },
+                    enabled = !form.isReclaiming,
                     shape = CircleShape,
                     border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
                     modifier = Modifier
@@ -513,8 +625,40 @@ private fun EcashSendSheetContent(
                 }
             }
 
+            if (!form.generatedSentId.isNullOrBlank()) {
+                OutlinedButton(
+                    onClick = { actions.onReclaimSentToken(form.generatedSentId) },
+                    enabled = !form.isReclaiming,
+                    shape = CircleShape,
+                    border = BorderStroke(ScrupleStroke.hairline, semantic.warning.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = semantic.warning),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                ) {
+                    if (form.isReclaiming) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = semantic.warning,
+                        )
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Reclaiming…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.Undo,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Reclaim to Balance")
+                    }
+                }
+            }
+
             TextButton(
                 onClick = actions::onSendReset,
+                enabled = !form.isReclaiming,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Send Another Payment")
@@ -526,6 +670,7 @@ private fun EcashSendSheetContent(
             mints = mints,
             selectedMintId = selectedMint?.federationId,
             onSelect = actions::onSendFedSelected,
+            enabled = !form.isProving,
         )
 
         Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
@@ -549,6 +694,7 @@ private fun EcashSendSheetContent(
             OutlinedTextField(
                 value = form.amountInput,
                 onValueChange = actions::onSendAmountChanged,
+                enabled = !form.isProving,
                 modifier = Modifier.fillMaxWidth(),
                 textStyle = MaterialTheme.typography.headlineSmall.tabular(),
                 placeholder = { Text("0.001") },
@@ -564,6 +710,7 @@ private fun EcashSendSheetContent(
         OutlinedTextField(
             value = form.memoInput,
             onValueChange = actions::onSendMemoChanged,
+            enabled = !form.isProving,
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Note (optional)") },
             placeholder = { Text("e.g. coffee, lunch") },
@@ -574,6 +721,14 @@ private fun EcashSendSheetContent(
         if (selectedMint != null && selectedMint.swapFeeGrains > 0L) {
             Text(
                 text = "Small mint fee: ${formatGrainsCount(selectedMint.swapFeeGrains)} grain(s)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (form.isProving) {
+            Text(
+                text = "Creating payment proof — please wait until finished.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1335,24 +1490,470 @@ private fun EcashMintDetailSheetContent(
 }
 
 @Composable
+private fun EcashSentTokenDetailSheetContent(
+    sentToken: EcashSentTokenItemUi,
+    detail: EcashSentTokenDetailUiState,
+    onCopyToken: (String) -> Unit,
+    onShareToken: (String) -> Unit,
+    onCheckStatus: () -> Unit,
+    onReclaim: () -> Unit,
+    onDismissRecord: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    var copied by remember(sentToken.id, sentToken.token) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = "Sent eCash",
+            badge = sentToken.displayStatus,
+            badgeTone = sentToken.tone,
+            onClose = onClose,
+        )
+
+        ScrupleCard(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            borderColor = semantic.hairline,
+            contentPadding = PaddingValues(14.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                InfoRow("Amount", "℈${formatGrainsToXsl(sentToken.amountGrains)} XSL")
+                if (sentToken.feeGrains > 0L) {
+                    InfoRow("Fee", "${formatGrainsCount(sentToken.feeGrains)} gr")
+                }
+                if (sentToken.memo.isNotBlank()) {
+                    InfoRow("Memo", sentToken.memo)
+                }
+                InfoRow("Mint", sentToken.fedDisplayName)
+                InfoRow("Created", sentToken.createdLabel)
+                if (sentToken.hasLockDescriptor) {
+                    InfoRow("Lock", "Locked token")
+                }
+            }
+        }
+
+        if (sentToken.isUnclaimed) {
+            QrCodeCard(
+                content = sentToken.token,
+                qrSize = 216.dp,
+                caption = "Have the recipient scan this QR code or paste the code below",
+            )
+
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                Text(
+                    text = sentToken.token,
+                    style = ScrupleTextStyles.monoData,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (!detail.statusMessage.isNullOrBlank()) {
+                StatusPill(text = detail.statusMessage, tone = StatusTone.POSITIVE, leadingDot = true)
+            }
+            SheetErrorCard(detail.errorMessage)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+            ) {
+                Button(
+                    onClick = {
+                        onCopyToken(sentToken.token)
+                        copied = true
+                    },
+                    enabled = !detail.isWorking,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                ) {
+                    Icon(
+                        imageVector = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(if (copied) "Copied" else "Copy Code")
+                }
+
+                OutlinedButton(
+                    onClick = { onShareToken(sentToken.token) },
+                    enabled = !detail.isWorking,
+                    shape = CircleShape,
+                    border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Share")
+                }
+            }
+
+            OutlinedButton(
+                onClick = onCheckStatus,
+                enabled = !detail.isWorking,
+                shape = CircleShape,
+                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            ) {
+                if (detail.isWorking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text("Checking…")
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Check Status")
+                }
+            }
+
+            if (sentToken.hasLockDescriptor) {
+                Text(
+                    text = "This payment has a lock condition and cannot be reclaimed directly as a bearer token.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Button(
+                    onClick = onReclaim,
+                    enabled = !detail.isWorking,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = semantic.warning,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    if (detail.isWorking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Reclaiming…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.Undo,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text("Reclaim to Balance")
+                    }
+                }
+                Text(
+                    text = "Reclaiming swaps this unclaimed token back into your own eCash balance. Once reclaimed, the code above will no longer work for the recipient.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            val finalSummary = if (sentToken.isReclaimed) {
+                "You reclaimed this payment back into your eCash balance."
+            } else {
+                "This payment has been claimed by the recipient."
+            }
+            ScrupleCard(
+                containerColor = sentToken.tone.resolveColor().copy(alpha = 0.08f),
+                borderColor = sentToken.tone.resolveColor().copy(alpha = 0.35f),
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Text(
+                    text = finalSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            if (!detail.statusMessage.isNullOrBlank()) {
+                StatusPill(text = detail.statusMessage, tone = StatusTone.POSITIVE, leadingDot = true)
+            }
+            SheetErrorCard(detail.errorMessage)
+
+            OutlinedButton(
+                onClick = onDismissRecord,
+                enabled = !detail.isWorking,
+                shape = CircleShape,
+                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.size(6.dp))
+                Text("Remove from History")
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashBackupMnemonicSheetContent(
+    backup: EcashBackupMnemonicUiState,
+    onClose: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    var revealed by remember(backup.words) { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = ScrupleSpacing.screenHorizontal)
+            .padding(bottom = ScrupleSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+    ) {
+        SheetHeader(
+            title = "eCash Backup Phrase",
+            badge = "Private",
+            badgeTone = StatusTone.WARNING,
+            onClose = onClose,
+        )
+
+        ScrupleCard(
+            containerColor = semantic.warning.copy(alpha = ScrupleColors.BadgeTintAlpha),
+            borderColor = semantic.warning.copy(alpha = 0.35f),
+            contentPadding = PaddingValues(12.dp),
+        ) {
+            Text(
+                text = "Never share these 24 words or take a photo of them. Anyone with these words can spend your eCash. Clipboard copy is disabled.",
+                style = MaterialTheme.typography.bodySmall,
+                color = semantic.warning,
+            )
+        }
+
+        if (backup.isLoading) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = ScrupleSpacing.lg),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.size(10.dp))
+                Text(
+                    text = "Loading eCash backup phrase…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (!backup.errorMessage.isNullOrBlank()) {
+            SheetErrorCard(backup.errorMessage)
+        } else if (backup.words.isEmpty()) {
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(16.dp),
+            ) {
+                Text(
+                    text = "eCash backup phrase is unavailable right now.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (!revealed) {
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(20.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.VisibilityOff,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Text(
+                        text = "Phrase hidden for privacy",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Make sure nobody is looking at your screen, then tap below to reveal all 24 words and write them down on paper.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = { revealed = true },
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                    ) {
+                        Icon(Icons.Outlined.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(8.dp))
+                        Text("Reveal 24-Word Phrase")
+                    }
+                }
+            }
+        } else {
+            val wordCount = backup.words.size
+            val rows = (wordCount + 1) / 2
+            ScrupleCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = semantic.hairline,
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (row in 0 until rows) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.md),
+                        ) {
+                            val leftIdx = row
+                            val rightIdx = row + rows
+                            EcashMnemonicWordCell(
+                                number = leftIdx + 1,
+                                word = backup.words.getOrNull(leftIdx).orEmpty(),
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (rightIdx < wordCount) {
+                                EcashMnemonicWordCell(
+                                    number = rightIdx + 1,
+                                    word = backup.words.getOrNull(rightIdx).orEmpty(),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = { revealed = false },
+                shape = CircleShape,
+                border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            ) {
+                Icon(Icons.Outlined.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Hide Phrase")
+            }
+        }
+
+        Button(
+            onClick = onClose,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+        ) {
+            Text("Done")
+        }
+    }
+}
+
+@Composable
+private fun EcashMnemonicWordCell(
+    number: Int,
+    word: String,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = number.toString().padStart(2, ' '),
+            style = ScrupleTextStyles.monoData,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = word,
+            style = ScrupleTextStyles.monoAddress.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+@Composable
 private fun RemoveMintConfirmDialog(
     mint: EcashFederationItemUi,
     activeDepositCount: Int,
+    activeDepositGrains: Long,
     activeWithdrawalCount: Int,
+    pendingSendCount: Int,
+    pendingSendGrains: Long,
+    unclaimedSentCount: Int,
+    unclaimedSentGrains: Long,
     isBusy: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val semantic = MaterialTheme.scrupleColors
     val hasUnspent = mint.unspentGrains > 0L
+    val hasActiveDeposits = activeDepositCount > 0
+    val hasPendingSends = pendingSendCount > 0 || pendingSendGrains > 0L
+    val hasUnclaimedSents = unclaimedSentCount > 0 || unclaimedSentGrains > 0L
     val hasPending = mint.pendingChangeGrains > 0L ||
         mint.pendingWithdrawalGrains > 0L ||
         mint.pendingMeltGrains > 0L ||
-        activeDepositCount > 0 ||
-        activeWithdrawalCount > 0
+        hasActiveDeposits ||
+        activeWithdrawalCount > 0 ||
+        hasPendingSends ||
+        hasUnclaimedSents
+    val requiresExplicitConfirmation = hasActiveDeposits || hasPendingSends || hasUnclaimedSents
+    var confirmedRisk by remember(mint.federationId, requiresExplicitConfirmation) {
+        mutableStateOf(false)
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isBusy) onDismiss() },
         title = { Text("Remove '${mint.displayName}'?") },
         text = {
             Column(
@@ -1388,20 +1989,91 @@ private fun RemoveMintConfirmDialog(
                                     color = semantic.negative,
                                 )
                             }
-                            if (activeDepositCount > 0) {
+                            if (hasActiveDeposits) {
+                                val depositAmt = if (activeDepositGrains > 0L) {
+                                    " (℈${formatGrainsToXsl(activeDepositGrains)} XSL)"
+                                } else {
+                                    ""
+                                }
                                 Text(
-                                    text = "$activeDepositCount pending deposit${if (activeDepositCount == 1) "" else "s"}",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = "$activeDepositCount pending deposit${if (activeDepositCount == 1) "" else "s"}$depositAmt",
+                                    style = MaterialTheme.typography.bodySmall.tabular(),
+                                    color = semantic.negative,
+                                )
+                            }
+                            if (hasPendingSends) {
+                                val count = pendingSendCount.coerceAtLeast(1)
+                                val amt = if (pendingSendGrains > 0L) {
+                                    " (℈${formatGrainsToXsl(pendingSendGrains)} XSL)"
+                                } else {
+                                    ""
+                                }
+                                Text(
+                                    text = "$count interrupted pending send${if (count == 1) "" else "s"}$amt",
+                                    style = MaterialTheme.typography.bodySmall.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                    color = semantic.negative,
+                                )
+                            }
+                            if (hasUnclaimedSents) {
+                                val count = unclaimedSentCount.coerceAtLeast(1)
+                                val amt = if (unclaimedSentGrains > 0L) {
+                                    " (℈${formatGrainsToXsl(unclaimedSentGrains)} XSL)"
+                                } else {
+                                    ""
+                                }
+                                Text(
+                                    text = "$count unclaimed sent payment${if (count == 1) "" else "s"}$amt",
+                                    style = MaterialTheme.typography.bodySmall.tabular().copy(fontWeight = FontWeight.SemiBold),
                                     color = semantic.negative,
                                 )
                             }
                         }
                     }
+
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = semantic.negative,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Unclaimed pending deposits (on-chain deposits not yet added to your balance) require the quote ID and are NOT automatically discovered from your 24-word backup phrase alone. Removing this mint permanently deletes local deposit quote records and local pending send records from this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
                     Text(
-                        text = "Removing this mint clears its local balance and pending transfers from this device. If the mint is still online later, you can reconnect it and recover unspent eCash from your 24-word backup phrase.",
+                        text = "Confirmed unspent eCash and deterministic unclaimed sent payments can be restored from your 24-word backup phrase later if this mint remains online.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+
+                    if (requiresExplicitConfirmation) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { confirmedRisk = !confirmedRisk }
+                                .padding(top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Checkbox(
+                                checked = confirmedRisk,
+                                onCheckedChange = { confirmedRisk = it },
+                            )
+                            Text(
+                                text = "I understand removing this mint deletes local deposit quotes and pending send records",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         text = "Remove this mint and its local history from this app? You can reconnect it anytime.",
@@ -1414,7 +2086,7 @@ private fun RemoveMintConfirmDialog(
         confirmButton = {
             Button(
                 onClick = onConfirm,
-                enabled = !isBusy,
+                enabled = !isBusy && (!requiresExplicitConfirmation || confirmedRisk),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = semantic.negative,
                     contentColor = MaterialTheme.colorScheme.onError,
