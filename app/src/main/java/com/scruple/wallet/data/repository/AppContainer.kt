@@ -162,15 +162,16 @@ class AppContainer(
                 walletsDir = walletsDir,
                 sqisignBackend = sqisignBackend,
             )
+            val ecashRepository = EcashRepository(
+                ecashBaseDir = File(appContext.filesDir, ECASH_DIR_NAME),
+                backend = ecashBackend,
+            )
             val walletRepository = WalletRepository(
                 walletStore = walletStore,
                 nodeManager = nodeManager,
                 settingsRepository = settingsRepository,
                 sqisignBackend = sqisignBackend,
-            )
-            val ecashRepository = EcashRepository(
-                ecashBaseDir = File(appContext.filesDir, ECASH_DIR_NAME),
-                backend = ecashBackend,
+                ecashRepository = ecashRepository,
             )
             val minerController = MinerController(
                 hasherFactory = hasherFactory ?: { NativeRandomXHasher(appContext) },

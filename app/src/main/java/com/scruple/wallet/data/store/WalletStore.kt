@@ -215,6 +215,63 @@ class FileWalletStore(
         setActiveSession(info, wallet, newPassphrase)
     }
 
+    /** Validate a rename without opening, rewriting, or switching the wallet. */
+    internal suspend fun prepareRename(name: String, requestedName: String): Pair<WalletFileInfo, WalletFileInfo> {
+        val source = listWallets().singleOrNull { it.name == name }
+            ?: throw IllegalArgumentException("Wallet '$name' not found")
+        val normalized = normalizeRenameName(requestedName)
+        if (source.file.name == "$normalized.json") return source to source
+        val target = File(walletsDir, "$normalized.json")
+        require(walletsDir.listFiles().orEmpty().none {
+            it != source.file && it.name.equals(target.name, ignoreCase = true)
+        } && !target.exists()) { "A wallet named '$normalized' already exists" }
+        require(source.file.canonicalFile.parentFile == walletsDir.canonicalFile &&
+            !Files.isSymbolicLink(source.file.toPath())) { "Invalid wallet file" }
+        return source to WalletFileInfo(normalized, target, source.encrypted)
+    }
+
+    /** Decode only for matching the companion storage fingerprint; do not alter the session. */
+    internal fun readForRename(info: WalletFileInfo, passphrase: String?): WalletData =
+        WalletEnvelopeCrypto.decodeWallet(info.file.readText(Charsets.UTF_8), passphrase)
+
+    internal fun renameFile(name: String): File {
+        require(name.isNotEmpty() && name == File(name).name && !name.startsWith(".") &&
+            name.endsWith(".json", ignoreCase = true)) { "Invalid wallet filename" }
+        return File(walletsDir, name)
+    }
+
+    /** Same-directory move, never replace the destination, never reserialize the envelope. */
+    internal fun moveWalletFile(from: File, to: File) {
+        require(from.isFile && !Files.isSymbolicLink(from.toPath())) { "Wallet file is missing or invalid" }
+        Files.move(from.toPath(), to.toPath())
+    }
+
+    internal fun updateRenamedSession(source: WalletFileInfo, destination: WalletFileInfo, passphrase: String?) {
+        val current = activeSession ?: return
+        if (current.name == source.name) {
+            setActiveSession(destination, current.wallet, passphrase)
+        }
+    }
+
+    companion object {
+        /** Desktop-compatible stem; reject unsafe characters rather than silently dropping them. */
+        fun normalizeRenameName(input: String): String {
+            require(input.none { it.isISOControl() }) { "Wallet name cannot contain control characters" }
+            val trimmed = input.trim()
+            val stem = if (trimmed.endsWith(".json", ignoreCase = true)) trimmed.dropLast(5).trim() else trimmed
+            require(stem.matches(Regex("[A-Za-z0-9_ -]+")) &&
+                stem.any { it.isLetterOrDigit() }) {
+                "Use letters, numbers, spaces, hyphens or underscores for the wallet name"
+            }
+            val normalized = stem.lowercase(java.util.Locale.ROOT).replace(Regex("\\s+"), "-")
+            require(normalized.length <= 80) { "Wallet name must be at most 80 characters" }
+            require(!normalized.matches(Regex("con|prn|aux|nul|com[1-9]|lpt[1-9]"))) {
+                "This wallet name is reserved"
+            }
+            return normalized
+        }
+    }
+
     override suspend fun deleteWallet(name: String): Boolean {
         val file = walletFile(name)
         if (activeSession?.name == file.nameWithoutExtension) {

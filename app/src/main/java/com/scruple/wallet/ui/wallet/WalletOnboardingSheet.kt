@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
@@ -96,7 +97,7 @@ fun WalletOnboardingSheet(
     ModalBottomSheet(
         onDismissRequest = {
             // Backup sheet requires explicit acknowledgement so users never accidentally dismiss their phrase
-            if (mode != WalletSheetMode.BACKUP) onDismiss()
+            if (mode != WalletSheetMode.BACKUP && !(mode == WalletSheetMode.RENAME && onboarding.isWorking)) onDismiss()
         },
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = ScrupleRadius.sheet, topEnd = ScrupleRadius.sheet),
@@ -172,6 +173,11 @@ fun WalletOnboardingContent(
                 onDismiss = onDismiss,
             )
             WalletSheetMode.ENCRYPT -> EncryptWalletSection(
+                onboarding = onboarding,
+                actions = actions,
+                onDismiss = onDismiss,
+            )
+            WalletSheetMode.RENAME -> RenameWalletSection(
                 onboarding = onboarding,
                 actions = actions,
                 onDismiss = onDismiss,
@@ -305,6 +311,9 @@ private fun WalletSwitcherSection(
                     if (w.isActive) {
                         StatusPill(text = "Active", tone = StatusTone.POSITIVE, icon = Icons.Outlined.Check)
                     }
+                    IconButton(onClick = { actions.onStartRenameWallet(w) }) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "Rename Wallet: ${w.name}")
+                    }
                 }
                 if (idx < wallets.lastIndex) {
                     HorizontalDivider(color = semantic.hairline, modifier = Modifier.padding(horizontal = 14.dp))
@@ -316,6 +325,12 @@ private fun WalletSwitcherSection(
     if (activeWallet != null) {
         SectionHeader(title = "Active Wallet Actions")
         ScrupleCard(contentPadding = PaddingValues(0.dp)) {
+            WalletActionRow(
+                icon = Icons.Outlined.Edit,
+                label = "Rename Wallet",
+                onClick = { actions.onStartRenameWallet(activeWallet) },
+            )
+            HorizontalDivider(color = semantic.hairline, modifier = Modifier.padding(horizontal = 14.dp))
             WalletActionRow(
                 icon = Icons.Outlined.Key,
                 label = "Back Up Recovery Phrase",
@@ -1206,6 +1221,53 @@ private fun EncryptWalletSection(
             .height(50.dp),
     ) {
         Text(if (onboarding.isWorking) "Encrypting…" else "Encrypt Wallet")
+    }
+}
+
+@Composable
+private fun RenameWalletSection(
+    onboarding: WalletOnboardingUiState,
+    actions: WalletActions,
+    onDismiss: () -> Unit,
+) {
+    val target = onboarding.renameTarget ?: return
+    SheetHeaderRow(
+        title = "Rename Wallet",
+        subtitle = "Rename '${target.name}' without changing its keys, balance or eCash history.",
+        onDismiss = if (onboarding.isWorking) null else onDismiss,
+    )
+    OutlinedTextField(
+        value = onboarding.walletName,
+        onValueChange = actions::onOnboardingNameChanged,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text("New wallet name") },
+        supportingText = { Text("Letters, numbers, spaces, hyphens and underscores; spaces become hyphens.") },
+        singleLine = true,
+        enabled = !onboarding.isWorking,
+    )
+    if (onboarding.renameRequiresPassphrase) {
+        OutlinedTextField(
+            value = onboarding.passphrase,
+            onValueChange = actions::onOnboardingPassphraseChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Wallet passphrase") },
+            supportingText = { Text("Needed to identify the matching eCash storage. The wallet stays locked.") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            enabled = !onboarding.isWorking,
+        )
+    }
+    onboarding.errorMessage?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.scrupleColors.negative)
+    }
+    Button(
+        onClick = actions::onRenameWalletConfirmed,
+        enabled = !onboarding.isWorking && onboarding.walletName.isNotBlank() &&
+            (!onboarding.renameRequiresPassphrase || onboarding.passphrase.isNotEmpty()),
+        shape = CircleShape,
+        modifier = Modifier.fillMaxWidth().height(50.dp),
+    ) {
+        Text(if (onboarding.isWorking) "Renaming…" else "Rename Wallet")
     }
 }
 

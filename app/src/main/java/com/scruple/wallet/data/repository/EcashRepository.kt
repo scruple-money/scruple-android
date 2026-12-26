@@ -35,6 +35,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
 import java.util.UUID
 
 /**
@@ -103,7 +104,10 @@ class EcashRepository(
         wallet: WalletData?,
         passphrase: String?,
         network: Network,
+        isCurrent: () -> Boolean = { true },
     ): Result<EcashRepoState> = mutex.withLock {
+        // A queued UI sync must not reopen an old name after a concurrent rename.
+        if (!isCurrent()) return@withLock Result.success(_state.value)
         if (!backend.isAvailable) {
             closeLocked()
             val next = EcashRepoState(
@@ -653,6 +657,45 @@ class EcashRepository(
         }
         // Newest reconstructed payments first
         return reconstructed.reversed()
+    }
+
+    /** WalletRepository holds its wallet mutex first; never acquire it from eCash code. */
+    internal suspend fun <T> withRenameLock(block: suspend () -> T): T = mutex.withLock { block() }
+
+    internal fun prepareDirectoryRename(oldName: String, newName: String, wallet: WalletData): Pair<String, String>? {
+        val old = resolveWalletDir(oldName, wallet, Network.MAINNET).parentFile!!
+        val new = resolveWalletDir(newName, wallet, Network.MAINNET).parentFile!!
+        if (old == new) return null
+        require(!new.exists() && !Files.isSymbolicLink(new.toPath())) {
+            "eCash storage for '$newName' already exists; choose a different name"
+        }
+        if (!old.exists() && !Files.isSymbolicLink(old.toPath())) return null
+        require(old.isDirectory && !Files.isSymbolicLink(old.toPath())) { "Invalid eCash storage directory" }
+        return old.name to new.name
+    }
+
+    /** Must be called under the rename lock. Close successfully before moving native files. */
+    internal suspend fun closeForRename(walletName: String, directoryName: String?) {
+        if (_state.value.walletName != walletName &&
+            (directoryName == null || openWalletDir?.parentFile?.name != directoryName)) return
+        if (openWalletDir != null) {
+            withContext(ioDispatcher) { backend.close() }
+        }
+        openWalletDir = null
+        openWalletKey = null
+        _state.update { it.copy(isReady = false) }
+    }
+
+    internal fun renameDirectory(name: String): File {
+        require(name == File(name).name && name.matches(Regex("[A-Za-z0-9._-]+_[0-9a-f]{12}"))) {
+            "Invalid eCash directory name"
+        }
+        return File(ecashBaseDir, name)
+    }
+
+    internal fun moveRenameDirectory(from: File, to: File) {
+        require(from.isDirectory && !Files.isSymbolicLink(from.toPath())) { "Invalid eCash source directory" }
+        Files.move(from.toPath(), to.toPath())
     }
 
     private fun closeLocked() {

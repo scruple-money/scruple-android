@@ -37,6 +37,7 @@ import com.scruple.wallet.core.tx.MultisigSignatureProgress
 import com.scruple.wallet.core.tx.RbfBuilder
 import com.scruple.wallet.core.tx.WalletManager
 import com.scruple.wallet.data.settings.SettingsRepository
+import com.scruple.wallet.data.settings.PendingWalletRename
 import com.scruple.wallet.data.store.FileWalletStore
 import com.scruple.wallet.data.store.UnlockedWalletSession
 import com.scruple.wallet.data.store.WalletFileInfo
@@ -58,6 +59,8 @@ import com.scruple.wallet.network.node.FeeRateTiers
 import com.scruple.wallet.network.node.NodeManager
 import com.scruple.wallet.network.rpc.ScrupleRpcApi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -140,6 +143,7 @@ class WalletRepository(
     private val settingsRepository: SettingsRepository,
     private val sqisignBackend: SqisignBackend = NativeSqisignBackend,
     private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
+    private val ecashRepository: EcashRepository? = null,
 ) {
     private val mutex = Mutex()
 
@@ -157,6 +161,8 @@ class WalletRepository(
 
     @Volatile
     private var explicitlyLockedByUser: Boolean = false
+
+    private var renameRecoveryRequired = false
 
     private val _state: MutableStateFlow<WalletRepoState> = run {
         val initialNetwork = lastObservedNodeNetwork ?: Network.MAINNET
@@ -184,6 +190,13 @@ class WalletRepository(
      * (auto-opening if unencrypted, or marking locked if passphrase-protected).
      */
     suspend fun initialize(): WalletRepoState = mutex.withLock {
+        try {
+            recoverPendingRenameLocked()
+            renameRecoveryRequired = false
+        } catch (failure: Throwable) {
+            renameRecoveryRequired = true
+            throw failure
+        }
         val wallets = walletStore.listWallets()
         val savedName = settingsRepository.getSettings().activeWalletFilename
         val target = wallets.firstOrNull { it.name == savedName } ?: wallets.firstOrNull()
@@ -342,6 +355,7 @@ class WalletRepository(
         passphrase: String? = null,
     ): Result<CreatedWalletResult> = mutex.withLock {
         runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
             val (wallet, mnemonic, info) = walletStore.createWallet(name, entropy32, passphrase)
             val session = UnlockedWalletSession(
                 name = info.name,
@@ -377,6 +391,7 @@ class WalletRepository(
         gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
     ): Result<WalletFileInfo> = mutex.withLock {
         runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
             val (wallet, info) = walletStore.importWalletFromMnemonic(name, mnemonic, passphrase, gapLimit)
             val session = UnlockedWalletSession(
                 name = info.name,
@@ -411,6 +426,7 @@ class WalletRepository(
         passphrase: String? = null,
     ): Result<WalletFileInfo> = mutex.withLock {
         runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
             val (wallet, info) = walletStore.importDesktopWalletJson(name, rawJson, passphrase)
             val session = UnlockedWalletSession(
                 name = info.name,
@@ -450,6 +466,7 @@ class WalletRepository(
     /** Open/unlock a wallet by [name] using optional [passphrase]. */
     suspend fun openWallet(name: String, passphrase: String? = null): Result<WalletData> = mutex.withLock {
         runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
             val session = walletStore.openWallet(name, passphrase)
             val switching = unlockedSession?.name != session.name
             replaceSessionLocked(session)
@@ -507,6 +524,7 @@ class WalletRepository(
         name: String? = null,
     ): Result<Unit> = mutex.withLock {
         runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
             val target = name ?: _state.value.activeWalletName
                 ?: throw IllegalStateException("No active wallet selected")
             val effectiveCurrent = currentPassphrase ?: unlockedSession
@@ -528,9 +546,123 @@ class WalletRepository(
         }
     }
 
+    /**
+     * Rename a local wallet and its exact seed-scoped eCash directory. The raw wallet file
+     * is moved, not decrypted/re-encrypted or reconstructed. Inactive wallets stay inactive.
+     */
+    suspend fun renameWallet(name: String, requestedName: String, passphrase: String? = null): Result<WalletFileInfo> =
+        mutex.withLock {
+            val result = runCatchingCancelSafe {
+                val store = walletStore as? FileWalletStore ?: error("Wallet renaming is unavailable")
+                val ecash = ecashRepository ?: error("eCash storage is not configured for wallet renaming")
+                check(settingsRepository.pendingWalletRename() == null) { "Restart the app to recover the pending wallet rename" }
+                val (source, target) = store.prepareRename(name, requestedName)
+                if (source == target) return@runCatchingCancelSafe source
+                val session = unlockedSession?.takeIf { it.name == source.name }
+                val secret = if (source.encrypted) session?.passphraseOrNull() ?: passphrase else null
+                val wallet = session?.wallet ?: store.readForRename(source, secret)
+                val active = _state.value.activeWalletName == source.name
+                val renamedList = store.listWallets().map { if (it.name == source.name) target else it }
+                    .sortedBy { it.name.lowercase() }
+                // Do not suspend cancellably between the filesystem moves and the settings commit.
+                withContext(NonCancellable) {
+                    ecash.withRenameLock {
+                        val dirs = ecash.prepareDirectoryRename(source.name, target.name, wallet)
+                        val record = PendingWalletRename(
+                            oldFile = source.file.name,
+                            newFile = target.file.name,
+                            oldEcashDirectory = dirs?.first,
+                            newEcashDirectory = dirs?.second,
+                            updateActiveWallet = active ||
+                                settingsRepository.getSettings().activeWalletFilename == source.name,
+                        )
+                        ecash.closeForRename(source.name, dirs?.first)
+                        settingsRepository.beginWalletRename(record)
+                        try {
+                            if (dirs != null) ecash.moveRenameDirectory(
+                                ecash.renameDirectory(dirs.first), ecash.renameDirectory(dirs.second),
+                            )
+                            store.moveWalletFile(source.file, target.file)
+                            settingsRepository.finishWalletRename(record, committed = true)
+                        } catch (failure: Throwable) {
+                            try {
+                                if (target.file.exists() && !source.file.exists()) {
+                                    store.moveWalletFile(target.file, source.file)
+                                }
+                                reconcileEcashRenameLocked(ecash, record, committed = false)
+                                settingsRepository.finishWalletRename(record, committed = false)
+                            } catch (rollbackFailure: Throwable) {
+                                // Keep the durable intent; initialization can recover without a passphrase.
+                                failure.addSuppressed(rollbackFailure)
+                                renameRecoveryRequired = true
+                                clearSessionLocked()
+                                explicitlyLockedByUser = true
+                                _state.update { it.copy(activeWallet = null, isLocked = true) }
+                            }
+                            throw failure
+                        }
+                        val nextSession = session?.let {
+                            UnlockedWalletSession(target.name, target.file, it.encrypted, it.wallet, secret?.toCharArray())
+                        }
+                        store.updateRenamedSession(source, target, secret)
+                        if (nextSession != null) replaceSessionLocked(nextSession)
+                        _state.update { current ->
+                            current.copy(
+                                wallets = renamedList,
+                                activeWalletName = if (active) target.name else current.activeWalletName,
+                                lastError = null,
+                            )
+                        }
+                    }
+                }
+                target
+            }.onFailure { err ->
+                _state.update { it.copy(lastError = err.message ?: "Failed to rename wallet") }
+            }
+            // Reopen the companion only if this operation closed the selected wallet. Its
+            // open failure is independent of the completed filesystem transaction.
+            val current = _state.value
+            val companion = ecashRepository
+            if (companion != null && current.isUnlocked && !companion.state.value.isReady &&
+                (current.activeWalletName == name || current.activeWalletName == result.getOrNull()?.name)) {
+                companion.syncWithWalletSession(
+                    current.activeWalletName, current.activeWallet, currentSessionPassphraseOrNull(), current.activeNetwork,
+                )
+            }
+            result
+        }
+
+    /** At startup, complete or undo an interrupted operation based on the surviving wallet file. */
+    private suspend fun recoverPendingRenameLocked() {
+        val record = settingsRepository.pendingWalletRename() ?: return
+        val store = walletStore as? FileWalletStore ?: error("Cannot recover wallet rename")
+        val ecash = ecashRepository ?: error("Cannot recover eCash wallet rename")
+        withContext(NonCancellable) {
+            ecash.withRenameLock {
+                val old = store.renameFile(record.oldFile)
+                val new = store.renameFile(record.newFile)
+                check(old.isFile xor new.isFile) { "Ambiguous interrupted wallet rename; files were preserved" }
+                reconcileEcashRenameLocked(ecash, record, committed = new.isFile)
+                settingsRepository.finishWalletRename(record, committed = new.isFile)
+            }
+        }
+    }
+
+    private fun reconcileEcashRenameLocked(ecash: EcashRepository, record: PendingWalletRename, committed: Boolean) {
+        val oldName = record.oldEcashDirectory ?: return
+        val newName = checkNotNull(record.newEcashDirectory)
+        val old = ecash.renameDirectory(oldName)
+        val new = ecash.renameDirectory(newName)
+        check(old.isDirectory xor new.isDirectory) { "Ambiguous interrupted eCash rename; directories were preserved" }
+        val from = if (committed) old else new
+        val to = if (committed) new else old
+        if (from.isDirectory) ecash.moveRenameDirectory(from, to)
+    }
+
     /** Delete a wallet file from local storage. */
     suspend fun deleteWallet(name: String): Result<Boolean> = mutex.withLock {
         runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
             val deleted = walletStore.deleteWallet(name)
             val wallets = walletStore.listWallets()
             if (_state.value.activeWalletName == name) {
