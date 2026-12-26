@@ -374,6 +374,7 @@ fun WalletScreen(
         WalletSheetMode.RECOVER,
         WalletSheetMode.ENCRYPT,
         WalletSheetMode.DELETE,
+        WalletSheetMode.RENAME,
         -> {
             WalletOnboardingSheet(
                 mode = state.activeSheet,

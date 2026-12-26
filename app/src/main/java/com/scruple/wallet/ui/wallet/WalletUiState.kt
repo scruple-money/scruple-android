@@ -39,6 +39,7 @@ enum class WalletSheetMode {
     RECOVER,
     ENCRYPT,
     DELETE,
+    RENAME,
 }
 
 data class WalletSummaryUi(
@@ -208,6 +209,8 @@ data class WalletOnboardingUiState(
     val recoverJsonInput: String = "",
     val unlockTarget: WalletSummaryUi? = null,
     val deleteTarget: WalletSummaryUi? = null,
+    val renameTarget: WalletSummaryUi? = null,
+    val renameRequiresPassphrase: Boolean = false,
     val isWorking: Boolean = false,
     val errorMessage: String? = null,
 )
@@ -282,6 +285,8 @@ interface WalletActions {
     fun onLockWallet() {}
     fun onExportWalletJson() {}
     fun onStartDeleteWallet(wallet: WalletSummaryUi) {}
+    fun onStartRenameWallet(wallet: WalletSummaryUi) {}
+    fun onRenameWalletConfirmed() {}
     fun onOnboardingNameChanged(value: String) {}
     fun onOnboardingPassphraseChanged(value: String) {}
     fun onOnboardingConfirmPassphraseChanged(value: String) {}

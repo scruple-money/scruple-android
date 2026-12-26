@@ -77,4 +77,29 @@ class FileWalletStoreTest {
         assertTrue(store2.deleteWallet("restored"))
         assertFalse(store2.hasWallet())
     }
+    @Test
+    fun renameNameNormalizationRejectsUnsafeAndAmbiguousNames() {
+        assertEquals("my-vault_2", FileWalletStore.normalizeRenameName("  My   Vault_2.JSON  "))
+        for (invalid in listOf("", " ", "../vault", "/vault", "a/b", "a\\b", ".hidden",
+            "x.json.json", "***", "___", "a:b", "a\nb", "CON", "COM1", "x".repeat(81))) {
+            assertTrue("Accepted unsafe name: $invalid",
+                runCatching { FileWalletStore.normalizeRenameName(invalid) }.isFailure)
+        }
+    }
+
+    @Test
+    fun renamePreflightRejectsCollisionAndDoesNotMutateFilesOrSession() = runTest {
+        val dir = tempFolder.newFolder()
+        val store = FileWalletStore(dir, backend)
+        val (_, _, first) = store.createWallet("first")
+        val (_, _, second) = store.createWallet("second")
+        val bytes = first.file.readBytes()
+        assertTrue(runCatching { store.prepareRename("first", " SECOND.JSON ") }.isFailure)
+        assertTrue(runCatching { store.prepareRename("../first", "new") }.isFailure)
+        val (source, same) = store.prepareRename("first", "FIRST")
+        assertEquals(source, same)
+        assertTrue(bytes.contentEquals(first.file.readBytes()))
+        assertEquals(second.name, store.currentSession()?.name)
+    }
+
 }
