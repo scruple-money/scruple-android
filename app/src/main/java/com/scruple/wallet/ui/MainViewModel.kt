@@ -437,10 +437,11 @@ class MainViewModel(
                     val repoState = container.walletRepository.state.value
                     val passphrase = container.walletRepository.currentSessionPassphraseOrNull()
                     val synced = container.ecashRepository.syncWithWalletSession(
-                        walletName = if (trigger.isUnlocked) trigger.walletName else null,
-                        wallet = if (trigger.isUnlocked) repoState.activeWallet else null,
-                        passphrase = if (trigger.isUnlocked) passphrase else null,
-                        network = trigger.network,
+                        walletName = if (repoState.isUnlocked) repoState.activeWalletName else null,
+                        wallet = if (repoState.isUnlocked) repoState.activeWallet else null,
+                        passphrase = if (repoState.isUnlocked) passphrase else null,
+                        network = repoState.activeNetwork,
+                        isCurrent = { isCurrentEcashSession(repoState) },
                     )
                     if (trigger.isUnlocked && synced.getOrNull()?.isReady == true) {
                         launch {
@@ -833,6 +834,16 @@ class MainViewModel(
     // WalletActions Implementation
     // -----------------------------------------------------------------------
 
+    private fun isCurrentEcashSession(previous: WalletRepoState): Boolean {
+        val current = container.walletRepository.state.value
+        return current.activeWalletName == previous.activeWalletName &&
+            current.isUnlocked == previous.isUnlocked &&
+            current.activeNetwork == previous.activeNetwork &&
+            current.activeWallet?.mnemonicEntropyHex == previous.activeWallet?.mnemonicEntropyHex &&
+            current.activeWallet?.masterSeedHex == previous.activeWallet?.masterSeedHex &&
+            current.activeWallet?.keys?.firstOrNull()?.addrHashHex == previous.activeWallet?.keys?.firstOrNull()?.addrHashHex
+    }
+
     val walletActions: WalletActions = object : WalletActions {
         override fun onToggleUnit() {
             _walletLocal.update { it.copy(showGrainsUnit = !it.showGrainsUnit) }
@@ -851,6 +862,7 @@ class MainViewModel(
                                     wallet = repo.activeWallet,
                                     passphrase = container.walletRepository.currentSessionPassphraseOrNull(),
                                     network = repo.activeNetwork,
+                                    isCurrent = { isCurrentEcashSession(repo) },
                                 )
                             }
                             container.ecashRepository.ensureDefaultMintConnected()
@@ -931,6 +943,7 @@ class MainViewModel(
         }
 
         override fun onDismissSheet() {
+            if (_walletLocal.value.activeSheet == WalletSheetMode.RENAME && _walletLocal.value.onboarding.isWorking) return
             previewJob?.cancel()
             setQrScannerConfig(null)
             _walletLocal.update {
@@ -1287,6 +1300,51 @@ class MainViewModel(
                         postToast("Desktop-compatible wallet JSON copied to clipboard")
                     },
                     onFailure = { postToast(it.message ?: "Failed to export wallet JSON") },
+                )
+            }
+        }
+
+        override fun onStartRenameWallet(wallet: WalletSummaryUi) {
+            val repo = container.walletRepository.state.value
+            _walletLocal.update {
+                it.copy(
+                    activeSheet = WalletSheetMode.RENAME,
+                    onboarding = WalletOnboardingUiState(
+                        walletName = wallet.name,
+                        renameTarget = wallet,
+                        renameRequiresPassphrase = wallet.isEncrypted &&
+                            !(repo.isUnlocked && repo.activeWalletName == wallet.name),
+                    ),
+                )
+            }
+        }
+
+        override fun onRenameWalletConfirmed() {
+            val onboarding = _walletLocal.value.onboarding
+            val target = onboarding.renameTarget ?: return
+            if (onboarding.isWorking) return
+            _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch(ioDispatcher) {
+                if (container.walletRepository.state.value.activeWalletName == target.name &&
+                    container.minerRepository.isActive) {
+                    container.minerRepository.stopMining()
+                }
+                val result = container.walletRepository.renameWallet(
+                    target.name, onboarding.walletName, onboarding.passphrase.takeIf { it.isNotEmpty() },
+                )
+                result.fold(
+                    onSuccess = { renamed ->
+                        _walletLocal.update {
+                            it.copy(activeSheet = WalletSheetMode.SWITCHER, onboarding = WalletOnboardingUiState())
+                        }
+                        postToast("Wallet renamed to '${renamed.name}'")
+                    },
+                    onFailure = { err ->
+                        _walletLocal.update {
+                            it.copy(onboarding = it.onboarding.copy(isWorking = false, passphrase = "",
+                                errorMessage = err.message ?: "Failed to rename wallet"))
+                        }
+                    },
                 )
             }
         }
@@ -7095,6 +7153,7 @@ class MainViewModel(
             WalletSheetMode.RECOVER,
             WalletSheetMode.UNLOCK,
             WalletSheetMode.ENCRYPT,
+            WalletSheetMode.RENAME,
         )
 
         private fun ByoeSourceUi.toCore(): EntropySource = when (this) {

@@ -20,9 +20,20 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.IOException
+
+/** Durable intent for recovering an interrupted rename, without keys or passphrases. */
+@Serializable
+internal data class PendingWalletRename(
+    val oldFile: String,
+    val newFile: String,
+    val oldEcashDirectory: String? = null,
+    val newEcashDirectory: String? = null,
+    val updateActiveWallet: Boolean = false,
+)
 
 /**
  * Persists Scruple Android application settings via AndroidX DataStore Preferences:
@@ -117,6 +128,28 @@ class SettingsRepository(
             } else {
                 prefs[KEY_ACTIVE_WALLET_FILENAME] = filename.trim()
             }
+        }
+    }
+
+    internal suspend fun pendingWalletRename(): PendingWalletRename? =
+        dataStore.data.first()[KEY_PENDING_WALLET_RENAME]?.let {
+            json.decodeFromString(PendingWalletRename.serializer(), it)
+        }
+
+    internal suspend fun beginWalletRename(rename: PendingWalletRename) {
+        dataStore.edit { prefs ->
+            check(prefs[KEY_PENDING_WALLET_RENAME] == null) { "A wallet rename is already pending" }
+            prefs[KEY_PENDING_WALLET_RENAME] = json.encodeToString(PendingWalletRename.serializer(), rename)
+        }
+    }
+
+    /** Commit the active filename and clear the recovery record in one atomic DataStore edit. */
+    internal suspend fun finishWalletRename(rename: PendingWalletRename, committed: Boolean) {
+        dataStore.edit { prefs ->
+            if (committed && rename.updateActiveWallet) {
+                prefs[KEY_ACTIVE_WALLET_FILENAME] = rename.newFile.substringBeforeLast('.')
+            }
+            prefs.remove(KEY_PENDING_WALLET_RENAME)
         }
     }
 
@@ -282,6 +315,7 @@ class SettingsRepository(
 
         private val KEY_NODE_PROFILES_JSON = stringPreferencesKey("node_profiles_json")
         private val KEY_ACTIVE_NODE_ID = stringPreferencesKey("active_node_id")
+        private val KEY_PENDING_WALLET_RENAME = stringPreferencesKey("pending_wallet_rename")
         private val KEY_ACTIVE_WALLET_FILENAME = stringPreferencesKey("active_wallet_filename")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
 
