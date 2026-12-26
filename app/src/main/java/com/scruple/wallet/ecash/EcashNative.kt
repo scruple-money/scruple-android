@@ -144,6 +144,26 @@ object EcashNative {
         return nativeDecodeTokenPreview(tokenStr)
     }
 
+    fun recoverPending(): String {
+        requireLoaded()
+        return nativeRecoverPending()
+    }
+
+    fun reclaimSentToken(sentId: String): String {
+        requireLoaded()
+        return nativeReclaimSentToken(sentId)
+    }
+
+    fun dismissSentToken(sentId: String): String {
+        requireLoaded()
+        return nativeDismissSentToken(sentId)
+    }
+
+    fun exportMnemonic(): String {
+        requireLoaded()
+        return nativeExportMnemonic()
+    }
+
     @JvmStatic
     private external fun nativeOpenOrInit(
         walletDir: String,
@@ -213,4 +233,16 @@ object EcashNative {
 
     @JvmStatic
     private external fun nativeDecodeTokenPreview(tokenStr: String): String
+
+    @JvmStatic
+    private external fun nativeRecoverPending(): String
+
+    @JvmStatic
+    private external fun nativeReclaimSentToken(sentId: String): String
+
+    @JvmStatic
+    private external fun nativeDismissSentToken(sentId: String): String
+
+    @JvmStatic
+    private external fun nativeExportMnemonic(): String
 }

@@ -60,6 +60,14 @@ interface EcashBackend {
     fun migrateRetiredNotes(fedIdHex: String): EcashMigrateResultDto
 
     fun decodeTokenPreview(tokenStr: String): EcashTokenPreviewDto
+
+    fun recoverPending(): EcashRecoverPendingResultDto
+
+    fun reclaimSentToken(sentId: String): EcashReclaimResultDto
+
+    fun dismissSentToken(sentId: String): EcashSnapshotDto
+
+    fun exportMnemonic(): String
 }
 
 object NativeEcashBackend : EcashBackend {
@@ -145,4 +153,15 @@ object NativeEcashBackend : EcashBackend {
 
     override fun decodeTokenPreview(tokenStr: String): EcashTokenPreviewDto =
         json.decodeFromString(EcashNative.decodeTokenPreview(tokenStr))
+
+    override fun recoverPending(): EcashRecoverPendingResultDto =
+        json.decodeFromString(EcashNative.recoverPending())
+
+    override fun reclaimSentToken(sentId: String): EcashReclaimResultDto =
+        json.decodeFromString(EcashNative.reclaimSentToken(sentId))
+
+    override fun dismissSentToken(sentId: String): EcashSnapshotDto =
+        json.decodeFromString(EcashNative.dismissSentToken(sentId))
+
+    override fun exportMnemonic(): String = EcashNative.exportMnemonic()
 }
