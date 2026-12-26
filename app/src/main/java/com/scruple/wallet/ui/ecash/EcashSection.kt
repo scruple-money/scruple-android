@@ -21,11 +21,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallMade
 import androidx.compose.material.icons.automirrored.outlined.CallReceived
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.NorthEast
+import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.SouthWest
@@ -145,6 +149,62 @@ fun LazyListScope.ecashWalletItems(
         }
     }
 
+    // Optional separate eCash seed backup warning (when !usesSharedWalletSeed)
+    if (state.isReady && !state.usesSharedWalletSeed) {
+        item(key = "ecash_separate_seed_warning") {
+            val warnTint = StatusTone.WARNING.resolveColor()
+            ScrupleCard(
+                containerColor = warnTint.copy(alpha = 0.08f),
+                borderColor = warnTint.copy(alpha = 0.40f),
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = warnTint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Separate eCash Backup Phrase",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = warnTint,
+                        )
+                    }
+                    Text(
+                        text = "This wallet uses a separate 24-word recovery phrase for eCash that is not shared with your on-chain wallet seed. Back it up on paper to protect your eCash balance.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = actions::onOpenBackupMnemonic,
+                        shape = CircleShape,
+                        border = BorderStroke(ScrupleStroke.hairline, warnTint.copy(alpha = 0.65f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = warnTint),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Key,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            text = "Back Up eCash Phrase",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Hero eCash Balance Card (with unified Pending card matching On-Chain!)
     item(key = "ecash_balance_hero") {
         EcashBalanceHeroCard(
@@ -155,11 +215,17 @@ fun LazyListScope.ecashWalletItems(
         )
     }
 
-    // 3. Pending Deposits & Withdrawals (shown whenever active transfers exist)
+    // 3. Pending Transfers (Interrupted Sends, Unclaimed Sent Payments, Deposits, Withdrawals)
+    val interruptedSends = state.pendingSends
+    val unclaimedSentTokens = state.sentTokens.filter { it.isUnclaimed }
     val activeDeposits = state.mintQuotes.filter { !it.isIssued && !it.state.equals("EXPIRED", true) }
     val activeWithdrawals = state.melts.filter { !it.isTerminal }
 
-    if (activeDeposits.isNotEmpty() || activeWithdrawals.isNotEmpty()) {
+    if (interruptedSends.isNotEmpty() ||
+        unclaimedSentTokens.isNotEmpty() ||
+        activeDeposits.isNotEmpty() ||
+        activeWithdrawals.isNotEmpty()
+    ) {
         item(key = "ecash_pending_transfers_header") {
             SectionHeader(
                 title = "Pending Transfers",
@@ -171,7 +237,42 @@ fun LazyListScope.ecashWalletItems(
             val semantic = MaterialTheme.scrupleColors
             ScrupleCard(contentPadding = PaddingValues(0.dp)) {
                 var rendered = 0
-                val totalCount = activeDeposits.size + activeWithdrawals.size
+                val totalCount = interruptedSends.size +
+                    unclaimedSentTokens.size +
+                    activeDeposits.size +
+                    activeWithdrawals.size
+
+                interruptedSends.forEach { pendingSend ->
+                    EcashPendingSendRow(
+                        pendingSend = pendingSend,
+                        isBusy = state.isBusy,
+                        onRecover = actions::onRecoverPending,
+                    )
+                    rendered++
+                    if (rendered < totalCount) {
+                        HorizontalDivider(
+                            color = semantic.hairline,
+                            modifier = Modifier.padding(horizontal = ScrupleSpacing.md),
+                        )
+                    }
+                }
+
+                unclaimedSentTokens.forEach { sentToken ->
+                    EcashUnclaimedSentRow(
+                        sentToken = sentToken,
+                        isBusy = state.isBusy,
+                        onOpen = { actions.onOpenSentTokenDetail(sentToken.id) },
+                        onReclaim = { actions.onReclaimSentToken(sentToken.id) },
+                    )
+                    rendered++
+                    if (rendered < totalCount) {
+                        HorizontalDivider(
+                            color = semantic.hairline,
+                            modifier = Modifier.padding(horizontal = ScrupleSpacing.md),
+                        )
+                    }
+                }
+
                 activeDeposits.forEach { quote ->
                     EcashDepositRow(
                         quote = quote,
@@ -300,7 +401,12 @@ fun LazyListScope.ecashWalletItems(
             val semantic = MaterialTheme.scrupleColors
             ScrupleCard(contentPadding = PaddingValues(0.dp)) {
                 recentCompleted.forEachIndexed { idx, item ->
-                    EcashRecentActivityRow(item = item)
+                    EcashRecentActivityRow(
+                        item = item,
+                        onClick = item.sentTokenId?.let { sentId ->
+                            { actions.onOpenSentTokenDetail(sentId) }
+                        },
+                    )
                     if (idx < recentCompleted.lastIndex) {
                         HorizontalDivider(
                             color = semantic.hairline,
@@ -314,10 +420,14 @@ fun LazyListScope.ecashWalletItems(
 }
 
 @Composable
-private fun EcashRecentActivityRow(item: EcashActivityItemUi) {
+private fun EcashRecentActivityRow(
+    item: EcashActivityItemUi,
+    onClick: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = ScrupleSpacing.md, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -341,19 +451,32 @@ private fun EcashRecentActivityRow(item: EcashActivityItemUi) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            SignedAmountText(
-                netGrains = item.netAmountGrains,
-                style = MaterialTheme.typography.titleSmall.tabular(),
-            )
-            StatusPill(
-                text = item.statusLabel,
-                tone = item.statusTone,
-                leadingDot = item.isPending,
-            )
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                SignedAmountText(
+                    netGrains = item.netAmountGrains,
+                    style = MaterialTheme.typography.titleSmall.tabular(),
+                )
+                StatusPill(
+                    text = item.statusLabel,
+                    tone = item.statusTone,
+                    leadingDot = item.isPending,
+                )
+            }
+            if (onClick != null) {
+                Icon(
+                    imageVector = Icons.Outlined.ChevronRight,
+                    contentDescription = "View details",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }
@@ -372,6 +495,16 @@ private fun EcashBalanceHeroCard(
     val displayCoinCount = activeMint?.unspentNoteCount ?: state.totalUnspentNoteCount
     val pendingChangeGrains = activeMint?.pendingChangeGrains ?: state.totalPendingChangeGrains
     val pendingWithdrawalGrains = activeMint?.pendingWithdrawalGrains ?: state.totalPendingWithdrawalGrains
+    val pendingSendGrains = (activeMint?.pendingSendGrains ?: state.totalPendingSendGrains)
+        .takeIf { it > 0L }
+        ?: state.pendingSends
+            .filter { activeMint == null || it.fedId == activeMint.federationId }
+            .sumOf { it.amountGrains }
+    val unclaimedSentGrains = (activeMint?.unclaimedSentGrains ?: state.totalUnclaimedSentGrains)
+        .takeIf { it > 0L }
+        ?: state.sentTokens
+            .filter { it.isUnclaimed && (activeMint == null || it.fedId == activeMint.federationId) }
+            .sumOf { it.amountGrains }
     val hasMints = state.federations.isNotEmpty()
 
     val activeQuotes = state.mintQuotes.filter { q ->
@@ -387,7 +520,13 @@ private fun EcashBalanceHeroCard(
         !m.isTerminal && (activeMint == null || m.fedId == activeMint.federationId)
     }
     val activeDepositCount = activeQuotes.count { it.state.equals("SEEN_MEMPOOL", true) || it.isPaid }
-    val totalPendingCount = activeWithdrawalCount + activeDepositCount
+    val activePendingSendCount = state.pendingSends.count { ps ->
+        activeMint == null || ps.fedId == activeMint.federationId
+    }
+    val activeUnclaimedSentCount = state.sentTokens.count { st ->
+        st.isUnclaimed && (activeMint == null || st.fedId == activeMint.federationId)
+    }
+    val totalPendingCount = activeWithdrawalCount + activeDepositCount + activePendingSendCount + activeUnclaimedSentCount
     val incomingPendingGrains = pendingChangeGrains + mempoolDepositGrains + readyToAddGrains
     val estAfterConfirmGrains = displayGrains + incomingPendingGrains
 
@@ -454,12 +593,17 @@ private fun EcashBalanceHeroCard(
             }
 
             // Unified Pending Card (consistent with On-Chain's Unconfirmed card!)
-            val hasPending = incomingPendingGrains > 0L || pendingWithdrawalGrains > 0L
+            val hasPending = incomingPendingGrains > 0L ||
+                pendingWithdrawalGrains > 0L ||
+                pendingSendGrains > 0L ||
+                unclaimedSentGrains > 0L ||
+                activePendingSendCount > 0 ||
+                activeUnclaimedSentCount > 0
             if (hasPending) {
-                val pendingTone = if (mempoolDepositGrains > 0L || readyToAddGrains > 0L) {
-                    StatusTone.POSITIVE
-                } else {
-                    StatusTone.WARNING
+                val pendingTone = when {
+                    pendingSendGrains > 0L || activePendingSendCount > 0 -> StatusTone.NEGATIVE
+                    mempoolDepositGrains > 0L || readyToAddGrains > 0L -> StatusTone.POSITIVE
+                    else -> StatusTone.WARNING
                 }
                 val pendingTint = pendingTone.resolveColor()
                 ScrupleCard(
@@ -543,6 +687,20 @@ private fun EcashBalanceHeroCard(
                                 StatusPill(
                                     text = "Withdrawing ℈${formatGrainsToXsl(pendingWithdrawalGrains)}",
                                     tone = StatusTone.INFO,
+                                )
+                            }
+                            if (pendingSendGrains > 0L) {
+                                StatusPill(
+                                    text = "Interrupted send ℈${formatGrainsToXsl(pendingSendGrains)}",
+                                    tone = StatusTone.NEGATIVE,
+                                    icon = Icons.Outlined.WarningAmber,
+                                )
+                            }
+                            if (unclaimedSentGrains > 0L) {
+                                StatusPill(
+                                    text = "Unclaimed sent ℈${formatGrainsToXsl(unclaimedSentGrains)}",
+                                    tone = StatusTone.WARNING,
+                                    icon = Icons.Outlined.Schedule,
                                 )
                             }
                         }
@@ -867,6 +1025,152 @@ private fun EcashMintRow(
                         tint = semantic.negative,
                         modifier = Modifier.size(18.dp),
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcashPendingSendRow(
+    pendingSend: EcashPendingSendItemUi,
+    isBusy: Boolean,
+    onRecover: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ScrupleSpacing.md, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Interrupted Send ℈${formatGrainsToXsl(pendingSend.amountGrains)} XSL",
+                    style = MaterialTheme.typography.titleSmall.tabular(),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val subtitle = buildList {
+                    if (pendingSend.memo.isNotBlank()) add(pendingSend.memo)
+                    add(pendingSend.fedDisplayName)
+                    add("Paused mid-send")
+                }.joinToString(" · ")
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            StatusPill(
+                text = "Interrupted",
+                tone = StatusTone.NEGATIVE,
+                leadingDot = true,
+            )
+        }
+
+        Button(
+            onClick = onRecover,
+            enabled = !isBusy,
+            shape = CircleShape,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Refresh,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(modifier = Modifier.size(6.dp))
+            Text("Resume / Recover Pending", style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+@Composable
+private fun EcashUnclaimedSentRow(
+    sentToken: EcashSentTokenItemUi,
+    isBusy: Boolean,
+    onOpen: () -> Unit,
+    onReclaim: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+            .padding(horizontal = ScrupleSpacing.md, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Unclaimed Send ℈${formatGrainsToXsl(sentToken.amountGrains)} XSL",
+                    style = MaterialTheme.typography.titleSmall.tabular(),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val subtitle = buildList {
+                    if (sentToken.memo.isNotBlank()) add(sentToken.memo)
+                    add(sentToken.fedDisplayName)
+                    add(sentToken.createdLabel)
+                }.joinToString(" · ")
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            StatusPill(
+                text = sentToken.displayStatus,
+                tone = sentToken.tone,
+                leadingDot = true,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = onOpen,
+                shape = CircleShape,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.QrCode2,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(modifier = Modifier.size(5.dp))
+                Text("View Code", style = MaterialTheme.typography.labelMedium)
+            }
+            if (!sentToken.hasLockDescriptor) {
+                TextButton(
+                    onClick = onReclaim,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.Undo,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("Reclaim", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }

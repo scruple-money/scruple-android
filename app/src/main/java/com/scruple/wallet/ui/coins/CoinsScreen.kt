@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AcUnit
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -95,6 +96,7 @@ import com.scruple.wallet.ui.components.formatGrainsToXsl
 import com.scruple.wallet.ui.components.resolveColor
 import com.scruple.wallet.ui.components.truncateMiddle
 import com.scruple.wallet.ui.ecash.EcashNoteItemUi
+import com.scruple.wallet.ui.ecash.EcashSentTokenDetailModal
 import com.scruple.wallet.ui.theme.ScrupleColors
 import com.scruple.wallet.ui.theme.ScrupleRadius
 import com.scruple.wallet.ui.theme.ScrupleSpacing
@@ -280,6 +282,19 @@ fun CoinsScreen(
             onRbfInputChanged = actions::onRbfFeeRateChanged,
             onBumpFee = { rate -> actions.onBumpFeeConfirm(detail.txidHex, rate) },
             onDismiss = actions::onDismissTxDetail,
+        )
+    }
+
+    state.selectedEcashSentToken?.let { sentToken ->
+        EcashSentTokenDetailModal(
+            sentToken = sentToken,
+            detail = state.ecashSentTokenDetail,
+            onCopyToken = actions::onCopyEcashSentToken,
+            onShareToken = actions::onShareEcashSentToken,
+            onCheckStatus = { actions.onCheckEcashSentTokenStatus(sentToken.fedId) },
+            onReclaim = { actions.onReclaimEcashSentToken(sentToken.id) },
+            onDismissRecord = { actions.onDismissEcashSentTokenHistory(sentToken.id) },
+            onDismiss = actions::onDismissEcashSentToken,
         )
     }
 
@@ -586,7 +601,12 @@ private fun ActivitySegmentContent(
                 item(key = "ecash_activity_list") {
                     ScrupleCard(contentPadding = PaddingValues(0.dp)) {
                         filteredEcash.forEachIndexed { idx, item ->
-                            EcashActivityRow(item = item)
+                            EcashActivityRow(
+                                item = item,
+                                onClick = item.sentTokenId?.let { sentId ->
+                                    { actions.onOpenEcashSentToken(sentId) }
+                                },
+                            )
                             if (idx < filteredEcash.lastIndex) {
                                 HorizontalDivider(
                                     color = semantic.hairline,
@@ -625,10 +645,14 @@ private fun ActivitySegmentContent(
 }
 
 @Composable
-private fun EcashActivityRow(item: EcashActivityItemUi) {
+private fun EcashActivityRow(
+    item: EcashActivityItemUi,
+    onClick: (() -> Unit)? = null,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = ScrupleSpacing.md, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -658,19 +682,32 @@ private fun EcashActivityRow(item: EcashActivityItemUi) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            SignedAmountText(
-                netGrains = item.netAmountGrains,
-                style = MaterialTheme.typography.titleSmall.tabular(),
-            )
-            StatusPill(
-                text = item.statusLabel,
-                tone = item.statusTone,
-                leadingDot = item.isPending,
-            )
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                SignedAmountText(
+                    netGrains = item.netAmountGrains,
+                    style = MaterialTheme.typography.titleSmall.tabular(),
+                )
+                StatusPill(
+                    text = item.statusLabel,
+                    tone = item.statusTone,
+                    leadingDot = item.isPending,
+                )
+            }
+            if (onClick != null) {
+                Icon(
+                    imageVector = Icons.Outlined.ChevronRight,
+                    contentDescription = "View sent payment",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }

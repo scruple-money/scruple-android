@@ -3,6 +3,8 @@ package com.scruple.wallet.ui.coins
 import com.scruple.wallet.core.model.CosignerRole
 import com.scruple.wallet.ui.components.StatusTone
 import com.scruple.wallet.ui.ecash.EcashNoteItemUi
+import com.scruple.wallet.ui.ecash.EcashSentTokenDetailUiState
+import com.scruple.wallet.ui.ecash.EcashSentTokenItemUi
 import com.scruple.wallet.ui.wallet.WalletActivityRowUi
 import com.scruple.wallet.ui.wallet.WalletHistoryKind
 
@@ -42,6 +44,7 @@ data class EcashActivityItemUi(
     val statusTone: StatusTone,
     val isPending: Boolean,
     val mintName: String,
+    val sentTokenId: String? = null,
 )
 
 enum class AddressFilterUi(val label: String) {
@@ -301,6 +304,9 @@ data class CoinsUiState(
     val activityFilter: ActivityFilterUi = ActivityFilterUi.ALL,
     val activityRows: List<WalletActivityRowUi> = emptyList(),
     val ecashActivity: List<EcashActivityItemUi> = emptyList(),
+    val selectedEcashSentToken: EcashSentTokenItemUi? = null,
+    val ecashSentTokenDetail: EcashSentTokenDetailUiState = EcashSentTokenDetailUiState(),
+    val ecashNetworkLabel: String = "MAINNET",
     val isHistoryScanning: Boolean = false,
     val selectedTxDetail: TxDetailUi? = null,
     val rbfFeeRateInput: String = "2",
@@ -337,6 +343,13 @@ interface CoinsActions {
     fun onActivityFilterSelected(filter: ActivityFilterUi) {}
     fun onOpenTxDetail(txidHex: String) {}
     fun onDismissTxDetail() {}
+    fun onOpenEcashSentToken(sentId: String) {}
+    fun onDismissEcashSentToken() {}
+    fun onCopyEcashSentToken(token: String) {}
+    fun onShareEcashSentToken(token: String) {}
+    fun onCheckEcashSentTokenStatus(fedId: String) {}
+    fun onReclaimEcashSentToken(sentId: String) {}
+    fun onDismissEcashSentTokenHistory(sentId: String) {}
     fun onRbfFeeRateChanged(value: String) {}
     fun onBumpFeeConfirm(txidHex: String, newFeeRateGrPerByte: Long) {}
 
