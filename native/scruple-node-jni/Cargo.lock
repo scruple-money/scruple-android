@@ -1289,8 +1289,8 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "scruple"
-version = "0.0.7"
-source = "git+https://github.com/scruple-money/scruple.git?branch=master#16e2230353d7e5f0e765d534b444d367b020499e"
+version = "0.1.2"
+source = "git+https://github.com/scruple-money/scruple.git?branch=master#d0741c4aab9692db4b8cc42d20841c59d383afec"
 dependencies = [
  "argon2",
  "bip39",
@@ -1322,7 +1322,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-core"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=43ee6b8173647fd3764d93faeef9b3bf1dd2c40e#43ee6b8173647fd3764d93faeef9b3bf1dd2c40e"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=70854d04cd29fc0b244f8a9178dc338b339ff6f9#70854d04cd29fc0b244f8a9178dc338b339ff6f9"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -1333,6 +1333,7 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
+ "sha2",
  "sqisign-rs",
  "sqisign-verify",
  "thiserror 2.0.21",
@@ -1342,7 +1343,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-wallet"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=43ee6b8173647fd3764d93faeef9b3bf1dd2c40e#43ee6b8173647fd3764d93faeef9b3bf1dd2c40e"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=70854d04cd29fc0b244f8a9178dc338b339ff6f9#70854d04cd29fc0b244f8a9178dc338b339ff6f9"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1351,6 +1352,7 @@ dependencies = [
  "clap",
  "fips204",
  "hex",
+ "libc",
  "rand 0.8.8",
  "reqwest",
  "scruple-cash-core",
@@ -1365,7 +1367,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-zk"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=43ee6b8173647fd3764d93faeef9b3bf1dd2c40e#43ee6b8173647fd3764d93faeef9b3bf1dd2c40e"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=70854d04cd29fc0b244f8a9178dc338b339ff6f9#70854d04cd29fc0b244f8a9178dc338b339ff6f9"
 dependencies = [
  "blake3",
  "rayon",
@@ -1468,6 +1470,17 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
