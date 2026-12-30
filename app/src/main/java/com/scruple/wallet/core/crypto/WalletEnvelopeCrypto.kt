@@ -8,6 +8,8 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.bouncycastle.crypto.InvalidCipherTextException
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
@@ -84,6 +86,20 @@ object WalletEnvelopeCrypto {
         val elem = compactJson.parseToJsonElement(rawJson)
         val obj = elem as? JsonObject ?: return false
         return obj["encrypted"]?.jsonPrimitive?.booleanOrNull == true
+    }
+
+    /**
+     * Peek the optional SIP-0003 `subseed_index` (`>= 1`) from an unencrypted wallet JSON file
+     * (envelope v1 or legacy raw `WalletData`) without performing any key derivation.
+     * Returns `null` for encrypted wallets or primary mnemonic/legacy wallets.
+     */
+    fun peekSubSeedIndex(rawJson: String): Int? {
+        val elem = runCatching { compactJson.parseToJsonElement(rawJson) }.getOrNull()
+        val obj = elem as? JsonObject ?: return null
+        if (obj["encrypted"]?.jsonPrimitive?.booleanOrNull == true) return null
+        val walletObj = runCatching { obj["wallet"]?.jsonObject }.getOrNull() ?: obj
+        val idx = walletObj["subseed_index"]?.jsonPrimitive?.intOrNull ?: return null
+        return idx.takeIf { it >= 1 }
     }
 
     /** Serialize an unencrypted wallet into a desktop-compatible pretty-printed `WalletFileEnvelope` JSON. */

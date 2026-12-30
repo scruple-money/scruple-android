@@ -208,6 +208,9 @@ fun SendSheetContent(
                     }
                 },
             )
+            val trimmedRecipient = state.recipientInput.trim()
+            val isLegacyHexRecipient = trimmedRecipient.lowercase().startsWith("xsl1:") ||
+                trimmedRecipient.lowercase().startsWith("xsl2:")
             when (effectiveValidation) {
                 RecipientValidationUi.VALID_V1_SINGLE_SIG -> {
                     StatusPill(text = "v1 single-sig (SQIsign)", tone = StatusTone.POSITIVE, leadingDot = true)
@@ -226,6 +229,16 @@ fun SendSheetContent(
                     StatusPill(text = "Invalid Scruple address", tone = StatusTone.NEGATIVE, leadingDot = true)
                 }
                 RecipientValidationUi.EMPTY -> Unit
+            }
+            if (isLegacyHexRecipient &&
+                (effectiveValidation == RecipientValidationUi.VALID_V1_SINGLE_SIG ||
+                    effectiveValidation == RecipientValidationUi.VALID_V2_MULTISIG)
+            ) {
+                StatusPill(
+                    text = "Legacy hex address (no checksum) — verify every character",
+                    tone = StatusTone.WARNING,
+                    leadingDot = true,
+                )
             }
         }
 
@@ -664,7 +677,17 @@ private fun SendConfirmTwoStepSheet(
         verificationPrompt = "Step 2: I have verified the recipient address, amount, and fee",
         isProcessing = state.isBroadcasting,
     ) {
-        PreviewRow("Pay to", truncateMiddle(state.recipientInput.trim(), 12))
+        val trimmedPayTo = state.recipientInput.trim()
+        val isLegacyPayTo = trimmedPayTo.lowercase().startsWith("xsl1:") ||
+            trimmedPayTo.lowercase().startsWith("xsl2:")
+        PreviewRow("Pay to", truncateMiddle(trimmedPayTo, 12))
+        if (isLegacyPayTo) {
+            Text(
+                text = "Legacy hex format (no checksum): verify exact characters above.",
+                style = MaterialTheme.typography.bodySmall,
+                color = semantic.warning,
+            )
+        }
         PreviewRow("Address Type", addrKind)
         PreviewRow("Send Amount") {
             AmountText(

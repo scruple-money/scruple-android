@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scruple.wallet.ecash.EcashConstants
 import com.scruple.wallet.ecash.EcashMeltSpeed
+import com.scruple.wallet.ecash.EcashSendLockMode
 import com.scruple.wallet.ui.components.MonoAddressRow
 import com.scruple.wallet.ui.components.QrCodeCard
 import com.scruple.wallet.ui.components.ScrupleCard
@@ -130,6 +131,7 @@ fun EcashActiveSheetHost(
                 )
                 EcashSheetMode.SEND -> EcashSendSheetContent(
                     networkLabel = state.networkLabel,
+                    ownSqisignPubkeyHex = state.sqisignPubkeyHex,
                     mints = state.federations,
                     form = state.sendForm,
                     actions = actions,
@@ -137,6 +139,7 @@ fun EcashActiveSheetHost(
                 )
                 EcashSheetMode.RECEIVE -> EcashReceiveSheetContent(
                     networkLabel = state.networkLabel,
+                    ownSqisignPubkeyHex = state.sqisignPubkeyHex,
                     form = state.receiveForm,
                     actions = actions,
                     onClose = actions::onDismissSheet,
@@ -162,6 +165,10 @@ fun EcashActiveSheetHost(
                         EcashMintDetailSheetContent(
                             mint = mint,
                             detail = state.fedDetail,
+                            preparedAvailableCount = state.preparedAvailableCount,
+                            preparedPendingReceiptCount = state.preparedPendingReceiptCount,
+                            preparedPendingWalCount = state.preparedPendingWalCount,
+                            preparedPendingTotalGrains = state.preparedPendingTotalGrains,
                             actions = actions,
                             onClose = actions::onDismissSheet,
                         )
@@ -175,6 +182,17 @@ fun EcashActiveSheetHost(
                             onCopyToken = actions::onSendCopyToken,
                             onShareToken = actions::onSendShareToken,
                             onCheckStatus = { actions.onCheckSentTokenStatus(sentToken.fedId) },
+                            onCheckHtlcPreimage = if (sentToken.isHtlc) {
+                                { actions.onCheckSentHtlcPreimage(sentToken.id) }
+                            } else {
+                                null
+                            },
+                            onCopyDisclosedPreimage = actions::onCopyDisclosedPreimage,
+                            onRefundLocked = if (sentToken.hasLockDescriptor) {
+                                { actions.onRefundSentLockedToken(sentToken.token) }
+                            } else {
+                                null
+                            },
                             onReclaim = { actions.onReclaimSentToken(sentToken.id) },
                             onDismissRecord = { actions.onDismissSentTokenRecord(sentToken.id) },
                             onClose = actions::onDismissSheet,
@@ -234,6 +252,9 @@ fun EcashSentTokenDetailModal(
     onDismissRecord: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onCheckHtlcPreimage: (() -> Unit)? = null,
+    onCopyDisclosedPreimage: (String) -> Unit = {},
+    onRefundLocked: (() -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -250,6 +271,9 @@ fun EcashSentTokenDetailModal(
             onCopyToken = onCopyToken,
             onShareToken = onShareToken,
             onCheckStatus = onCheckStatus,
+            onCheckHtlcPreimage = onCheckHtlcPreimage,
+            onCopyDisclosedPreimage = onCopyDisclosedPreimage,
+            onRefundLocked = onRefundLocked,
             onReclaim = onReclaim,
             onDismissRecord = onDismissRecord,
             onClose = onDismiss,
@@ -506,6 +530,7 @@ private fun EcashAddMintSheetContent(
 @Composable
 private fun EcashSendSheetContent(
     networkLabel: String,
+    ownSqisignPubkeyHex: String,
     mints: List<EcashFederationItemUi>,
     form: EcashSendFormUiState,
     actions: EcashActions,
@@ -718,6 +743,144 @@ private fun EcashSendSheetContent(
             shape = RoundedCornerShape(ScrupleRadius.md),
         )
 
+        // Optional conditional lock selector (Bearer, P2PK 0x01, HTLC SHA-256 0x03, HTLC BLAKE3 0x02).
+        // Collapsed by default for Bearer sends so the primary CTA stays above the fold on small viewports;
+        // a subtle button below the CTA expands the conditional lock controls in place above the CTA.
+        var showLockOptions by remember(form.lockMode) {
+            mutableStateOf(form.lockMode != EcashSendLockMode.BEARER)
+        }
+        if (showLockOptions || form.lockMode != EcashSendLockMode.BEARER) {
+            Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "PAYMENT CONDITION",
+                        style = ScrupleTextStyles.sectionEyebrow,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (form.lockMode == EcashSendLockMode.BEARER) {
+                        Text(
+                            text = "Hide",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.clickable(enabled = !form.isProving) { showLockOptions = false },
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                ) {
+                    EcashSendLockMode.entries.forEach { mode ->
+                        val selected = form.lockMode == mode
+                        val unsupportedSha256 = mode == EcashSendLockMode.HTLC_SHA256 &&
+                            selectedMint != null && !selectedMint.supportsHtlcSha256
+                        Surface(
+                            onClick = { if (!form.isProving) actions.onSendLockModeChanged(mode) },
+                            shape = CircleShape,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            border = BorderStroke(
+                                ScrupleStroke.hairline,
+                                if (selected) MaterialTheme.colorScheme.primary else semantic.hairline,
+                            ),
+                        ) {
+                            Text(
+                                text = if (unsupportedSha256) "${mode.label} (N/A)" else mode.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = when {
+                                    unsupportedSha256 -> semantic.muted
+                                    selected -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (form.lockMode != EcashSendLockMode.BEARER) {
+            if (form.lockMode == EcashSendLockMode.HTLC_SHA256 &&
+                selectedMint != null && !selectedMint.supportsHtlcSha256
+            ) {
+                StatusPill(
+                    text = "This mint does not advertise SHA-256 HTLC (0x03) support yet",
+                    tone = StatusTone.WARNING,
+                    leadingDot = true,
+                )
+            }
+            OutlinedTextField(
+                value = form.receiverPkInput,
+                onValueChange = actions::onSendReceiverPkChanged,
+                enabled = !form.isProving,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Recipient SQIsign Public Key (166 hex)") },
+                placeholder = { Text("83-byte hex pubkey…") },
+                textStyle = ScrupleTextStyles.monoData,
+                singleLine = true,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+            )
+            if (form.lockMode == EcashSendLockMode.HTLC_SHA256 ||
+                form.lockMode == EcashSendLockMode.HTLC_BLAKE3
+            ) {
+                OutlinedTextField(
+                    value = form.htlcDigestInput,
+                    onValueChange = actions::onSendHtlcDigestChanged,
+                    enabled = !form.isProving,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = {
+                        Text(
+                            if (form.lockMode == EcashSendLockMode.HTLC_SHA256) {
+                                "SHA-256 Payment Hash (64 hex)"
+                            } else {
+                                "BLAKE3 HTLC Digest (64 hex)"
+                            },
+                        )
+                    },
+                    placeholder = { Text("32-byte digest hex…") },
+                    textStyle = ScrupleTextStyles.monoData,
+                    singleLine = true,
+                    shape = RoundedCornerShape(ScrupleRadius.md),
+                )
+            }
+            OutlinedTextField(
+                value = form.locktimeSecsInput,
+                onValueChange = actions::onSendLocktimeSecsChanged,
+                enabled = !form.isProving,
+                modifier = Modifier.fillMaxWidth(),
+                label = {
+                    Text(
+                        if (form.lockMode == EcashSendLockMode.P2PK) {
+                            "Refund Timeout (seconds, 0 = no refund)"
+                        } else {
+                            "Refund Timeout (seconds, required > 0)"
+                        },
+                    )
+                },
+                placeholder = { Text("3600") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+            )
+            if (ownSqisignPubkeyHex.isNotBlank()) {
+                Text(
+                    text = "Refund key defaults to this wallet's SQIsign pubkey (${truncateMiddle(ownSqisignPubkeyHex, 8)}).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
         if (selectedMint != null && selectedMint.swapFeeGrains > 0L) {
             Text(
                 text = "Small mint fee: ${formatGrainsCount(selectedMint.swapFeeGrains)} grain(s)",
@@ -759,12 +922,22 @@ private fun EcashSendSheetContent(
                 )
             }
         }
+
+        if (!showLockOptions && form.lockMode == EcashSendLockMode.BEARER && !form.isProving) {
+            TextButton(
+                onClick = { showLockOptions = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Add P2PK / HTLC Lock Condition")
+            }
+        }
     }
 }
 
 @Composable
 private fun EcashReceiveSheetContent(
     networkLabel: String,
+    ownSqisignPubkeyHex: String,
     form: EcashReceiveFormUiState,
     actions: EcashActions,
     onClose: () -> Unit,
@@ -838,11 +1011,25 @@ private fun EcashReceiveSheetContent(
                 contentPadding = PaddingValues(14.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StatusPill(
-                        text = "Valid eCash payment",
-                        tone = StatusTone.POSITIVE,
-                        leadingDot = true,
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusPill(
+                            text = "Valid eCash payment",
+                            tone = StatusTone.POSITIVE,
+                            leadingDot = true,
+                        )
+                        if (preview.hasLockDescriptor) {
+                            val lockLabel = when {
+                                preview.isHtlcSha256 -> "SHA-256 HTLC (0x03)"
+                                preview.isHtlc -> "BLAKE3 HTLC (0x02)"
+                                preview.isP2pk -> "P2PK (0x01)"
+                                else -> "Locked"
+                            }
+                            StatusPill(text = lockLabel, tone = StatusTone.INFO)
+                        }
+                    }
                     InfoRow("Amount", "℈${formatGrainsToXsl(preview.totalAmountGrains)} XSL")
                     if (preview.gatewayUrl.isNotBlank()) {
                         val host = preview.gatewayUrl
@@ -854,7 +1041,25 @@ private fun EcashReceiveSheetContent(
                     if (preview.memo.isNotBlank()) {
                         InfoRow("Note", preview.memo)
                     }
+                    if (!preview.htlcDigestHex.isNullOrBlank()) {
+                        InfoRow("Hash", truncateMiddle(preview.htlcDigestHex, 10))
+                    }
+                    if ((preview.locktime ?: 0L) > 0L) {
+                        InfoRow("Refund Locktime", "${preview.locktime} (unix)")
+                    }
                 }
+            }
+            if (preview.isHtlc) {
+                OutlinedTextField(
+                    value = form.htlcPreimageInput,
+                    onValueChange = actions::onReceiveHtlcPreimageChanged,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("HTLC Preimage (64 hex)") },
+                    placeholder = { Text("32-byte secret preimage hex…") },
+                    textStyle = ScrupleTextStyles.monoData,
+                    singleLine = true,
+                    shape = RoundedCornerShape(ScrupleRadius.md),
+                )
             }
         } else if (!form.previewError.isNullOrBlank() && form.tokenInput.isNotBlank()) {
             StatusPill(
@@ -864,11 +1069,30 @@ private fun EcashReceiveSheetContent(
             )
         }
 
+        if (ownSqisignPubkeyHex.isNotBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Your SQIsign key: ${truncateMiddle(ownSqisignPubkeyHex, 8)}",
+                    style = ScrupleTextStyles.monoData,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(onClick = { actions.onCopyOwnSqisignPubkey(ownSqisignPubkeyHex) }) {
+                    Text("Copy Key")
+                }
+            }
+        }
+
         SheetErrorCard(form.errorMessage)
 
+        val isHtlcPreview = preview?.isHtlc == true
         Button(
-            onClick = actions::onReceiveClaimSubmit,
-            enabled = form.tokenInput.isNotBlank() && form.previewError == null && !form.isSwapping,
+            onClick = if (isHtlcPreview) actions::onReceiveHtlcClaimSubmit else actions::onReceiveClaimSubmit,
+            enabled = form.tokenInput.isNotBlank() && form.previewError == null && !form.isSwapping &&
+                (!isHtlcPreview || form.htlcPreimageInput.trim().length == 64),
             shape = CircleShape,
             modifier = Modifier
                 .fillMaxWidth()
@@ -884,9 +1108,24 @@ private fun EcashReceiveSheetContent(
                 Text("Adding to Balance…")
             } else {
                 Text(
-                    text = "Claim eCash",
+                    text = if (isHtlcPreview) "Claim HTLC with Preimage" else "Claim eCash",
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 )
+            }
+        }
+
+        if (preview?.hasLockDescriptor == true) {
+            OutlinedButton(
+                onClick = actions::onReceiveHtlcRefundSubmit,
+                enabled = form.tokenInput.isNotBlank() && !form.isSwapping,
+                shape = CircleShape,
+                border = BorderStroke(ScrupleStroke.hairline, semantic.warning.copy(alpha = 0.6f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = semantic.warning),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            ) {
+                Text("Refund Expired Locked Token")
             }
         }
     }
@@ -1226,6 +1465,14 @@ private fun EcashWithdrawSheetContent(
                     }
                 },
             )
+            val meltAddrTrimmed = form.addressInput.trim().lowercase()
+            if (meltAddrTrimmed.startsWith("xsl1:") || meltAddrTrimmed.startsWith("xsl2:")) {
+                StatusPill(
+                    text = "Legacy hex address (no checksum) — verify every character",
+                    tone = StatusTone.WARNING,
+                    leadingDot = true,
+                )
+            }
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
@@ -1321,6 +1568,10 @@ private fun EcashWithdrawSheetContent(
 private fun EcashMintDetailSheetContent(
     mint: EcashFederationItemUi,
     detail: EcashFedDetailUiState,
+    preparedAvailableCount: Int,
+    preparedPendingReceiptCount: Int,
+    preparedPendingWalCount: Int,
+    preparedPendingTotalGrains: Long,
     actions: EcashActions,
     onClose: () -> Unit,
 ) {
@@ -1358,6 +1609,76 @@ private fun EcashMintDetailSheetContent(
                     InfoRow("Send Fee", "${formatGrainsCount(mint.swapFeeGrains)} gr")
                 }
                 InfoRow("Min Withdrawal Fee", "℈${formatGrainsToXsl(mint.minMeltFeeReserveGrains)} XSL")
+                InfoRow("Lock Support", mint.lockCapabilitiesSummary)
+                InfoRow(
+                    "HTLC Preimage Lookup",
+                    if (mint.htlcPreimageDisclosure) "Supported (SIP-0002 §6.5)" else "Legacy mint",
+                )
+            }
+        }
+
+        // SIP-0002 §3.6 Prepared Receive Secrets (Seedless Bearer Receive Pool)
+        ScrupleCard(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            borderColor = semantic.hairline,
+            contentPadding = PaddingValues(14.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Seedless Receive Pool (SIP-0002 §3.6)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "Pre-derived secrets let this phone swap incoming plain bearer eCash while locked without exposing your wallet seed.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                InfoRow("Ready Secrets", "$preparedAvailableCount")
+                if (preparedPendingReceiptCount > 0) {
+                    InfoRow(
+                        "Pending Import",
+                        "$preparedPendingReceiptCount (℈${formatGrainsToXsl(preparedPendingTotalGrains)} XSL)",
+                    )
+                }
+                if (preparedPendingWalCount > 0) {
+                    InfoRow("Interrupted Swaps (WAL)", "$preparedPendingWalCount")
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                ) {
+                    OutlinedButton(
+                        onClick = { actions.onPrepareReceiveSecrets(mint.federationId) },
+                        enabled = !detail.isWorking,
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Prepare 8 Secrets")
+                    }
+                    if (preparedPendingReceiptCount > 0) {
+                        Button(
+                            onClick = actions::onAbsorbPreparedReceipts,
+                            enabled = !detail.isWorking,
+                            shape = CircleShape,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Import Pending")
+                        }
+                    }
+                }
+                if (preparedPendingWalCount > 0) {
+                    OutlinedButton(
+                        onClick = { actions.onRecoverPreparedPending(mint.federationId) },
+                        enabled = !detail.isWorking,
+                        shape = CircleShape,
+                        border = BorderStroke(ScrupleStroke.hairline, semantic.warning.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = semantic.warning),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Recover Pending Seedless Swap ($preparedPendingWalCount)")
+                    }
+                }
             }
         }
 
@@ -1496,6 +1817,9 @@ private fun EcashSentTokenDetailSheetContent(
     onCopyToken: (String) -> Unit,
     onShareToken: (String) -> Unit,
     onCheckStatus: () -> Unit,
+    onCheckHtlcPreimage: (() -> Unit)? = null,
+    onCopyDisclosedPreimage: (String) -> Unit = {},
+    onRefundLocked: (() -> Unit)? = null,
     onReclaim: () -> Unit,
     onDismissRecord: () -> Unit,
     onClose: () -> Unit,
@@ -1541,8 +1865,42 @@ private fun EcashSentTokenDetailSheetContent(
                 }
                 InfoRow("Mint", sentToken.fedDisplayName)
                 InfoRow("Created", sentToken.createdLabel)
-                if (sentToken.hasLockDescriptor) {
-                    InfoRow("Lock", "Locked token")
+                sentToken.lockDisplayLabel?.let { lockLbl ->
+                    InfoRow("Lock", lockLbl)
+                }
+                if (!sentToken.htlcDigestHex.isNullOrBlank()) {
+                    InfoRow("HTLC Hash", truncateMiddle(sentToken.htlcDigestHex, 10))
+                }
+                if ((sentToken.locktime ?: 0L) > 0L) {
+                    InfoRow("Refund Locktime", "${sentToken.locktime} (unix)")
+                }
+            }
+        }
+
+        if (!detail.preimageStatus.isNullOrBlank()) {
+            ScrupleCard(
+                containerColor = semantic.info.copy(alpha = 0.08f),
+                borderColor = semantic.info.copy(alpha = 0.35f),
+                contentPadding = PaddingValues(12.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InfoRow("HTLC Preimage Status", detail.preimageStatus)
+                    if (!detail.disclosedPreimageHex.isNullOrBlank()) {
+                        Text(
+                            text = detail.disclosedPreimageHex,
+                            style = ScrupleTextStyles.monoData,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        OutlinedButton(
+                            onClick = { onCopyDisclosedPreimage(detail.disclosedPreimageHex) },
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text("Copy Claimed Preimage")
+                        }
+                    }
                 }
             }
         }
@@ -1643,9 +2001,37 @@ private fun EcashSentTokenDetailSheetContent(
                 }
             }
 
+            if (sentToken.isHtlc && onCheckHtlcPreimage != null) {
+                OutlinedButton(
+                    onClick = onCheckHtlcPreimage,
+                    enabled = !detail.isWorking,
+                    shape = CircleShape,
+                    border = BorderStroke(ScrupleStroke.hairline, semantic.info.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                ) {
+                    Text("Check Claimed HTLC Preimage")
+                }
+            }
+
             if (sentToken.hasLockDescriptor) {
+                if (onRefundLocked != null) {
+                    OutlinedButton(
+                        onClick = onRefundLocked,
+                        enabled = !detail.isWorking,
+                        shape = CircleShape,
+                        border = BorderStroke(ScrupleStroke.hairline, semantic.warning.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = semantic.warning),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                    ) {
+                        Text("Refund After Locktime Expiry")
+                    }
+                }
                 Text(
-                    text = "This payment has a lock condition and cannot be reclaimed directly as a bearer token.",
+                    text = "This payment has a lock condition and cannot be reclaimed directly as a bearer token (use Refund once locktime expires).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1708,6 +2094,20 @@ private fun EcashSentTokenDetailSheetContent(
                 StatusPill(text = detail.statusMessage, tone = StatusTone.POSITIVE, leadingDot = true)
             }
             SheetErrorCard(detail.errorMessage)
+
+            if (sentToken.isHtlc && onCheckHtlcPreimage != null) {
+                OutlinedButton(
+                    onClick = onCheckHtlcPreimage,
+                    enabled = !detail.isWorking,
+                    shape = CircleShape,
+                    border = BorderStroke(ScrupleStroke.hairline, semantic.info.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                ) {
+                    Text("Lookup Disclosed HTLC Preimage")
+                }
+            }
 
             OutlinedButton(
                 onClick = onDismissRecord,

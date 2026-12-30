@@ -6,6 +6,9 @@ import com.scruple.wallet.core.crypto.WalletEnvelopeCrypto
 import com.scruple.wallet.core.model.WalletData
 import com.scruple.wallet.core.params.ScrupleConstants
 import com.scruple.wallet.core.tx.WalletManager
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -17,7 +20,10 @@ data class WalletFileInfo(
     val name: String,
     val file: File,
     val encrypted: Boolean,
-)
+    val subseedIndex: Int? = null,
+) {
+    val isSubSeed: Boolean get() = subseedIndex != null
+}
 
 data class UnlockedWalletSession(
     val name: String,
@@ -53,6 +59,14 @@ interface WalletStore {
         gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
     ): Pair<WalletData, WalletFileInfo>
 
+    suspend fun importWalletFromSubSeed(
+        name: String,
+        subSeedToken: String,
+        passphrase: String? = null,
+        gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
+    ): Pair<WalletData, WalletFileInfo> =
+        throw UnsupportedOperationException("importWalletFromSubSeed not implemented")
+
     suspend fun importDesktopWalletJson(
         name: String,
         rawJson: String,
@@ -80,6 +94,7 @@ class FileWalletStore(
     private val sqisignBackend: SqisignBackend = NativeSqisignBackend,
 ) : WalletStore {
     private val secureRandom = SecureRandom()
+    private val metaJson = Json { ignoreUnknownKeys = true }
 
     @Volatile
     private var activeSession: UnlockedWalletSession? = null
@@ -95,13 +110,21 @@ class FileWalletStore(
 
     override suspend fun listWallets(): List<WalletFileInfo> {
         if (!walletsDir.exists() || !walletsDir.isDirectory) return emptyList()
+        val cachedMeta = readSubSeedMeta()
         return walletsDir.listFiles()
             .orEmpty()
             .filter { it.isFile && it.extension.equals("json", ignoreCase = true) && !it.name.startsWith(".") }
             .map { f ->
-                val enc = runCatching { WalletEnvelopeCrypto.isEncryptedJson(f.readText(Charsets.UTF_8)) }
-                    .getOrDefault(false)
-                WalletFileInfo(name = f.nameWithoutExtension, file = f, encrypted = enc)
+                val raw = runCatching { f.readText(Charsets.UTF_8) }.getOrNull()
+                val enc = raw?.let { runCatching { WalletEnvelopeCrypto.isEncryptedJson(it) }.getOrDefault(false) }
+                    ?: false
+                val stem = f.nameWithoutExtension
+                val subIdx = if (!enc && raw != null) {
+                    WalletEnvelopeCrypto.peekSubSeedIndex(raw)
+                } else {
+                    cachedMeta[stem]?.takeIf { it >= 1 }
+                }
+                WalletFileInfo(name = stem, file = f, encrypted = enc, subseedIndex = subIdx)
             }
             .sortedBy { it.name.lowercase() }
     }
@@ -124,7 +147,13 @@ class FileWalletStore(
             WalletManager.createNew(sqisignBackend)
         }
         writeWalletFile(file, wallet, passphrase)
-        val info = WalletFileInfo(name = file.nameWithoutExtension, file = file, encrypted = !passphrase.isNullOrEmpty())
+        updateSubSeedMeta(file.nameWithoutExtension, wallet.subseedIndex?.toInt())
+        val info = WalletFileInfo(
+            name = file.nameWithoutExtension,
+            file = file,
+            encrypted = !passphrase.isNullOrEmpty(),
+            subseedIndex = wallet.subseedIndex?.toInt(),
+        )
         setActiveSession(info, wallet, passphrase)
         return Triple(wallet, mnemonic, info)
     }
@@ -139,7 +168,34 @@ class FileWalletStore(
         val file = uniqueWalletFile(name)
         val wallet = WalletManager.fromMnemonic(mnemonic, gapLimit, sqisignBackend)
         writeWalletFile(file, wallet, passphrase)
-        val info = WalletFileInfo(name = file.nameWithoutExtension, file = file, encrypted = !passphrase.isNullOrEmpty())
+        updateSubSeedMeta(file.nameWithoutExtension, wallet.subseedIndex?.toInt())
+        val info = WalletFileInfo(
+            name = file.nameWithoutExtension,
+            file = file,
+            encrypted = !passphrase.isNullOrEmpty(),
+            subseedIndex = wallet.subseedIndex?.toInt(),
+        )
+        setActiveSession(info, wallet, passphrase)
+        return wallet to info
+    }
+
+    override suspend fun importWalletFromSubSeed(
+        name: String,
+        subSeedToken: String,
+        passphrase: String?,
+        gapLimit: Int,
+    ): Pair<WalletData, WalletFileInfo> {
+        ensureDir()
+        val file = uniqueWalletFile(name)
+        val wallet = WalletManager.fromSubSeed(subSeedToken, gapLimit, sqisignBackend)
+        writeWalletFile(file, wallet, passphrase)
+        updateSubSeedMeta(file.nameWithoutExtension, wallet.subseedIndex?.toInt())
+        val info = WalletFileInfo(
+            name = file.nameWithoutExtension,
+            file = file,
+            encrypted = !passphrase.isNullOrEmpty(),
+            subseedIndex = wallet.subseedIndex?.toInt(),
+        )
         setActiveSession(info, wallet, passphrase)
         return wallet to info
     }
@@ -159,10 +215,12 @@ class FileWalletStore(
         } else {
             writeWalletFile(file, wallet, passphrase)
         }
+        updateSubSeedMeta(file.nameWithoutExtension, wallet.subseedIndex?.toInt())
         val info = WalletFileInfo(
             name = file.nameWithoutExtension,
             file = file,
             encrypted = isEnc || !passphrase.isNullOrEmpty(),
+            subseedIndex = wallet.subseedIndex?.toInt(),
         )
         setActiveSession(info, wallet, passphrase)
         return wallet to info
@@ -178,7 +236,13 @@ class FileWalletStore(
         val raw = file.readText(Charsets.UTF_8)
         val enc = WalletEnvelopeCrypto.isEncryptedJson(raw)
         val wallet = WalletEnvelopeCrypto.decodeWallet(raw, passphrase)
-        val info = WalletFileInfo(name = file.nameWithoutExtension, file = file, encrypted = enc)
+        updateSubSeedMeta(file.nameWithoutExtension, wallet.subseedIndex?.toInt())
+        val info = WalletFileInfo(
+            name = file.nameWithoutExtension,
+            file = file,
+            encrypted = enc,
+            subseedIndex = wallet.subseedIndex?.toInt(),
+        )
         return setActiveSession(info, wallet, if (enc) passphrase else null)
     }
 
@@ -195,6 +259,7 @@ class FileWalletStore(
             }
         }
         writeWalletFile(file, wallet, passphrase)
+        updateSubSeedMeta(file.nameWithoutExtension, wallet.subseedIndex?.toInt())
         val current = activeSession
         if (current != null && current.name == file.nameWithoutExtension) {
             activeSession = current.copy(wallet = wallet, encrypted = !passphrase.isNullOrEmpty())
@@ -211,7 +276,13 @@ class FileWalletStore(
         val raw = file.readText(Charsets.UTF_8)
         val wallet = WalletEnvelopeCrypto.decodeWallet(raw, currentPassphrase)
         writeWalletFile(file, wallet, newPassphrase)
-        val info = WalletFileInfo(name = file.nameWithoutExtension, file = file, encrypted = true)
+        updateSubSeedMeta(file.nameWithoutExtension, wallet.subseedIndex?.toInt())
+        val info = WalletFileInfo(
+            name = file.nameWithoutExtension,
+            file = file,
+            encrypted = true,
+            subseedIndex = wallet.subseedIndex?.toInt(),
+        )
         setActiveSession(info, wallet, newPassphrase)
     }
 
@@ -227,7 +298,7 @@ class FileWalletStore(
         } && !target.exists()) { "A wallet named '$normalized' already exists" }
         require(source.file.canonicalFile.parentFile == walletsDir.canonicalFile &&
             !Files.isSymbolicLink(source.file.toPath())) { "Invalid wallet file" }
-        return source to WalletFileInfo(normalized, target, source.encrypted)
+        return source to WalletFileInfo(normalized, target, source.encrypted, source.subseedIndex)
     }
 
     /** Decode only for matching the companion storage fingerprint; do not alter the session. */
@@ -244,6 +315,7 @@ class FileWalletStore(
     internal fun moveWalletFile(from: File, to: File) {
         require(from.isFile && !Files.isSymbolicLink(from.toPath())) { "Wallet file is missing or invalid" }
         Files.move(from.toPath(), to.toPath())
+        renameSubSeedMeta(from.nameWithoutExtension, to.nameWithoutExtension)
     }
 
     internal fun updateRenamedSession(source: WalletFileInfo, destination: WalletFileInfo, passphrase: String?) {
@@ -254,6 +326,8 @@ class FileWalletStore(
     }
 
     companion object {
+        private const val WALLET_META_FILE_NAME = ".wallet_meta.json"
+
         /** Desktop-compatible stem; reject unsafe characters rather than silently dropping them. */
         fun normalizeRenameName(input: String): String {
             require(input.none { it.isISOControl() }) { "Wallet name cannot contain control characters" }
@@ -279,7 +353,58 @@ class FileWalletStore(
         }
         val lockFile = File(file.parentFile, "${file.name}.lock")
         lockFile.delete()
-        return file.delete()
+        val deleted = file.delete()
+        if (deleted) {
+            updateSubSeedMeta(file.nameWithoutExtension, null)
+        }
+        return deleted
+    }
+
+    private fun subSeedMetaFile(): File = File(walletsDir, WALLET_META_FILE_NAME)
+
+    private fun readSubSeedMeta(): Map<String, Int> {
+        val f = subSeedMetaFile()
+        if (!f.isFile) return emptyMap()
+        return runCatching {
+            metaJson.decodeFromString(
+                MapSerializer(String.serializer(), Int.serializer()),
+                f.readText(Charsets.UTF_8),
+            )
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun writeSubSeedMeta(meta: Map<String, Int>) {
+        runCatching {
+            val f = subSeedMetaFile()
+            if (meta.isEmpty()) {
+                f.delete()
+                return
+            }
+            val encoded = metaJson.encodeToString(
+                MapSerializer(String.serializer(), Int.serializer()),
+                meta,
+            )
+            writeFileAtomic0600(f, encoded.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private fun updateSubSeedMeta(walletStem: String, subseedIndex: Int?) {
+        val current = readSubSeedMeta().toMutableMap()
+        if (subseedIndex != null && subseedIndex >= 1) {
+            if (current[walletStem] == subseedIndex) return
+            current[walletStem] = subseedIndex
+        } else {
+            if (current.remove(walletStem) == null) return
+        }
+        writeSubSeedMeta(current)
+    }
+
+    private fun renameSubSeedMeta(oldStem: String, newStem: String) {
+        if (oldStem == newStem) return
+        val current = readSubSeedMeta().toMutableMap()
+        val existing = current.remove(oldStem) ?: return
+        current[newStem] = existing
+        writeSubSeedMeta(current)
     }
 
     private fun setActiveSession(

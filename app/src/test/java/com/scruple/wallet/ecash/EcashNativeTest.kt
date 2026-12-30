@@ -245,4 +245,115 @@ class EcashNativeTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun v020_subseedProvisioning_preparedReceives_andHtlcJniSymbolsLinked() {
+        assumeTrue("Host libscruple_ecash.so must be available", NativeEcashBackend.isAvailable)
+        val rootDir = Files.createTempDirectory("scruple-ecash-v020-jni-test").toFile()
+        val primaryDir = java.io.File(rootDir, "primary")
+        val subDir = java.io.File(rootDir, "sub1")
+        val prepDir = java.io.File(rootDir, "prepared")
+        try {
+            // 1. Primary mnemonic wallet: confirm starting slot index & provision SIP-0003 slot #1
+            val snap0 = NativeEcashBackend.openOrInit(
+                walletDir = primaryDir.absolutePath,
+                network = "testnet",
+                mnemonic = testMnemonic,
+                passphrase = null,
+            )
+            assertEquals(false, snap0.isSubSeed)
+            assertEquals(null, snap0.subseedIndex)
+            assertEquals(false, snap0.subseedAllocationConfirmed)
+
+            val confirmedSnap = NativeEcashBackend.confirmNextSubSeedIndex(1)
+            assertEquals(true, confirmedSnap.subseedAllocationConfirmed)
+            assertEquals(1, confirmedSnap.nextSubseedIndex)
+
+            val provisioned = NativeEcashBackend.provisionNextSubSeed("Android Phone")
+            assertEquals(1, provisioned.subseedIndex)
+            assertEquals(
+                "xslsubAAQEAAADdpX_NsIenK_CIWQ_HLRGyCgtodNE-VFvfCY84YGHNXLWcRfBX9mbMQwZggJTZOcRZyI6kpfeihbg7KWuUha0QA87XVQ",
+                provisioned.token,
+            )
+            assertEquals(2, provisioned.snapshot.nextSubseedIndex)
+            assertEquals(1, provisioned.snapshot.provisionedSubseeds.size)
+            assertEquals("ACTIVE", provisioned.snapshot.provisionedSubseeds[0].status)
+
+            // Snapshot JSON must NEVER leak the sub-seed token
+            val rawSnapJson = EcashNative.getSnapshot()
+            assertTrue("Snapshot JSON leaked sub-seed token", !rawSnapJson.contains(provisioned.token))
+
+            // Monotonic status transition: ACTIVE -> RETIRED succeeds, RETIRED -> ACTIVE fails
+            val retiredSnap = NativeEcashBackend.setSubSeedStatus(1, "RETIRED", null)
+            assertEquals("RETIRED", retiredSnap.provisionedSubseeds[0].status)
+            assertTrue(runCatching { NativeEcashBackend.setSubSeedStatus(1, "ACTIVE", null) }.isFailure)
+
+            // 2. Open isolated SIP-0003 sub-seed wallet from the exact xslsubA... token
+            val slot2Token = NativeEcashBackend.deriveSubSeedToken(2).token
+            NativeEcashBackend.close()
+            val subSnap = NativeEcashBackend.openOrInitSubSeed(
+                walletDir = subDir.absolutePath,
+                network = "testnet",
+                subSeedToken = provisioned.token,
+                passphrase = "sub-pass",
+            )
+            assertEquals(true, subSnap.isSubSeed)
+            assertEquals(1, subSnap.subseedIndex)
+            assertEquals(166, subSnap.sqisignPubkeyHex.length)
+            assertNotEquals(snap0.sqisignPubkeyHex, subSnap.sqisignPubkeyHex)
+            // exportMnemonic refuses sub-seed wallets cleanly
+            assertTrue(runCatching { NativeEcashBackend.exportMnemonic() }.isFailure)
+
+            // Re-opening existing sub-seed dir with matching token succeeds; mismatched slot or primary dir fails!
+            NativeEcashBackend.close()
+            assertTrue(
+                "Must reject opening primary mnemonic dir via openOrInitSubSeed",
+                runCatching {
+                    NativeEcashBackend.openOrInitSubSeed(primaryDir.absolutePath, "testnet", provisioned.token, null)
+                }.isFailure,
+            )
+            assertTrue(
+                "Must reject opening slot #1 dir with slot #2 token",
+                runCatching {
+                    NativeEcashBackend.openOrInitSubSeed(subDir.absolutePath, "testnet", slot2Token, "sub-pass")
+                }.isFailure,
+            )
+            val reopenedSub = NativeEcashBackend.openOrInitSubSeed(
+                walletDir = subDir.absolutePath,
+                network = "testnet",
+                subSeedToken = provisioned.token,
+                passphrase = "sub-pass",
+            )
+            assertEquals(1, reopenedSub.subseedIndex)
+
+            // 3. Verify HTLC/P2PK/Preimage JNI symbols link and validate arguments cleanly
+            assertTrue(
+                runCatching {
+                    NativeEcashBackend.sendP2pk("aa".repeat(32), 10_000L, "bb".repeat(83), -1L, "")
+                }.isFailure,
+            )
+            assertTrue(
+                runCatching {
+                    NativeEcashBackend.sendHtlc("aa".repeat(32), 10_000L, EcashHtlcHashAlg.SHA256, "cc".repeat(32), "bb".repeat(83), 0L, "")
+                }.isFailure,
+            )
+            assertTrue(runCatching { NativeEcashBackend.receiveHtlcClaim("invalid", "dd".repeat(32)) }.isFailure)
+            assertTrue(runCatching { NativeEcashBackend.receiveHtlcRefund("invalid") }.isFailure)
+            assertTrue(runCatching { NativeEcashBackend.checkHtlcPreimage("invalid") }.isFailure)
+            assertTrue(runCatching { NativeEcashBackend.checkSentHtlcPreimage("missing_id") }.isFailure)
+
+            // 4. Verify Prepared Receive Secrets JNI symbols link & work even while wallet is closed
+            NativeEcashBackend.close()
+            val prepStatus = NativeEcashBackend.getPreparedReceiveStatus(prepDir.absolutePath, "testnet", null)
+            assertEquals("testnet", prepStatus.network)
+            assertEquals(0, prepStatus.availableSecretCount)
+            assertEquals(0, prepStatus.pendingReceiptCount)
+            val recoveredPrep = NativeEcashBackend.recoverPreparedPending(prepDir.absolutePath, "testnet", null)
+            assertEquals(0, recoveredPrep.pendingWalCount)
+            assertTrue(runCatching { NativeEcashBackend.receivePrepared(prepDir.absolutePath, "testnet", "invalid") }.isFailure)
+        } finally {
+            NativeEcashBackend.close()
+            rootDir.deleteRecursively()
+        }
+    }
 }

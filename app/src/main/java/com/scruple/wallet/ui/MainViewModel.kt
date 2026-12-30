@@ -31,12 +31,16 @@ import com.scruple.wallet.data.settings.AppSettings
 import com.scruple.wallet.data.settings.MinerPreferences
 import com.scruple.wallet.data.settings.ThemeMode
 import com.scruple.wallet.ecash.EcashConstants
+import com.scruple.wallet.ecash.EcashHtlcHashAlg
 import com.scruple.wallet.ecash.EcashMeltSpeed
+import com.scruple.wallet.ecash.EcashSendLockMode
 import com.scruple.wallet.miner.MinerConfig
 import com.scruple.wallet.miner.MinerTelemetry
 import com.scruple.wallet.miner.MiningMode
 import com.scruple.wallet.miner.PayoutAddress
 import com.scruple.wallet.miner.pool.MiningTargetMode
+import com.scruple.wallet.miner.pool.PoolDirectoryLogic
+import com.scruple.wallet.miner.pool.PoolDirectorySnapshot
 import com.scruple.wallet.miner.pool.PoolProtocol
 import com.scruple.wallet.miner.pool.PoolRestOverview
 import com.scruple.wallet.miner.pool.PoolUrlValidator
@@ -100,6 +104,8 @@ import com.scruple.wallet.ui.ecash.EcashUiState
 import com.scruple.wallet.ui.ecash.WalletLayerMode
 import com.scruple.wallet.ui.miner.MinerActions
 import com.scruple.wallet.ui.miner.MinerUiState
+import com.scruple.wallet.ui.miner.PoolDirectoryEntryUi
+import com.scruple.wallet.ui.miner.PoolDirectoryUiState
 import com.scruple.wallet.ui.miner.PoolMinerUiState
 import com.scruple.wallet.ui.miner.PoolProfileDraftUi
 import com.scruple.wallet.ui.miner.PoolProfileItemUi
@@ -123,9 +129,11 @@ import com.scruple.wallet.ui.wallet.ByoeSourceUi
 import com.scruple.wallet.ui.wallet.ByoeStatusUi
 import com.scruple.wallet.ui.wallet.FeePresetsUi
 import com.scruple.wallet.ui.wallet.NodeStatusUi
+import com.scruple.wallet.ui.wallet.ProvisionedSubSeedItemUi
 import com.scruple.wallet.ui.wallet.ReceiveUiState
 import com.scruple.wallet.ui.wallet.RecentAddressUi
 import com.scruple.wallet.ui.wallet.RecipientValidationUi
+import com.scruple.wallet.ui.wallet.RecoverImportMode
 import com.scruple.wallet.ui.wallet.SendFormUiState
 import com.scruple.wallet.ui.wallet.TxPreviewUi
 import com.scruple.wallet.ui.wallet.WalletActions
@@ -259,12 +267,16 @@ class MainViewModel(
     private var previewJob: Job? = null
     private var deepLinkJob: Job? = null
     private var poolStatsPollJob: Job? = null
+    private var periodicRescanJob: Job? = null
     private var pendingDeepLink: ScrupleDeepLink? = null
     private var lastSyncedTipHeight: Long = -1L
+    private var lastSyncedTipHash: String = ""
+    private var lastSyncedWasLocalIbd: Boolean = false
     private var lastSyncedMempoolSig: String = ""
     private var lastSyncedUsingElectrum: Boolean = false
     private var lastSyncedWalletName: String? = null
     private var lastAppliedNetwork: Network? = null
+    private var poolDirectoryPrepopulateAttempted: Boolean = false
 
     private val settingsState: StateFlow<AppSettings> = container.settingsRepository.settings
         .stateIn(
@@ -346,17 +358,31 @@ class MainViewModel(
         initialValue = CoinsUiState(),
     )
 
+    private val poolDirectoryBundle: StateFlow<PoolDirectoryBundle> = combine(
+        container.minerRepository.poolDirectory,
+        container.minerRepository.poolDirectoryError,
+        container.minerRepository.poolDirectoryLoading,
+    ) { snap, err, loading ->
+        PoolDirectoryBundle(snapshot = snap, error = err, loading = loading)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = PoolDirectoryBundle(),
+    )
+
     private val poolStatsBundle: StateFlow<PoolStatsBundle> = combine(
         container.minerRepository.poolRestOverview,
         container.minerRepository.poolRestError,
         container.minerRepository.poolRestRefreshing,
         _poolLocal,
-    ) { overview, err, refreshing, local ->
+        poolDirectoryBundle,
+    ) { overview, err, refreshing, local, dirBundle ->
         PoolStatsBundle(
             overview = overview,
             error = err,
             refreshing = refreshing,
             local = local,
+            directory = dirBundle,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -442,7 +468,7 @@ class MainViewModel(
                     val repoState = container.walletRepository.state.value
                     val passphrase = container.walletRepository.currentSessionPassphraseOrNull()
                     val synced = container.ecashRepository.syncWithWalletSession(
-                        walletName = if (repoState.isUnlocked) repoState.activeWalletName else null,
+                        walletName = repoState.activeWalletName,
                         wallet = if (repoState.isUnlocked) repoState.activeWallet else null,
                         passphrase = if (repoState.isUnlocked) passphrase else null,
                         network = repoState.activeNetwork,
@@ -486,6 +512,7 @@ class MainViewModel(
                     NodeSyncSignal(
                         isConnected = node.isWalletReady,
                         height = node.effectiveWalletHeight,
+                        tipHash = node.chainInfo?.tipHash.orEmpty(),
                         activeProfileId = node.activeProfile?.id,
                         effectiveNetwork = node.chainInfo?.network
                             ?.takeIf { n -> n.isNotBlank() }
@@ -515,6 +542,7 @@ class MainViewModel(
                     // When Electrum fallback is disabled and the embedded node is actively doing IBD,
                     // avoid hammering the local node's ChainState lock with repeated full wallet rescans
                     // on every intermediate block height tick. Sync once on connect and again once caught up.
+                    val ibdJustFinished = lastSyncedWasLocalIbd && !signal.isLocalIbd
                     val skipIntermediateIbdSync = signal.isLocalIbd &&
                         walletName == lastSyncedWalletName &&
                         lastSyncedTipHeight >= 0L &&
@@ -522,11 +550,15 @@ class MainViewModel(
                     if (signal.isConnected &&
                         !skipIntermediateIbdSync &&
                         (signal.height != lastSyncedTipHeight ||
+                            signal.tipHash != lastSyncedTipHash ||
+                            ibdJustFinished ||
                             signal.mempoolTxSignature != lastSyncedMempoolSig ||
                             signal.usingElectrumFallback != lastSyncedUsingElectrum ||
                             walletName != lastSyncedWalletName)
                     ) {
                         lastSyncedTipHeight = signal.height
+                        lastSyncedTipHash = signal.tipHash
+                        lastSyncedWasLocalIbd = signal.isLocalIbd
                         lastSyncedMempoolSig = signal.mempoolTxSignature
                         lastSyncedUsingElectrum = signal.usingElectrumFallback
                         lastSyncedWalletName = walletName
@@ -535,14 +567,46 @@ class MainViewModel(
                         }
                         refreshAllMultisigVaultBalances()
                     } else if (signal.isConnected && !signal.isLocalIbd) {
+                        lastSyncedWasLocalIbd = false
                         val savedVaults = container.walletRepository.state.value.activeWallet?.multisigVaults.orEmpty()
                         if (savedVaults.any { it.id !in vaultBalancesCache.value }) {
                             refreshAllMultisigVaultBalances()
                         }
+                    } else {
+                        lastSyncedWasLocalIbd = signal.isLocalIbd
+                    }
+
+                    // Keep a lightweight background HD rescan running periodically (with exponential
+                    // error backoff) so multi-device shared-seed / SIP-0003 wallets never drift.
+                    if (signal.isConnected && !signal.isLocalIbd) {
+                        if (periodicRescanJob?.isActive != true) {
+                            periodicRescanJob = viewModelScope.launch(ioDispatcher) {
+                                var backoffMs = BACKGROUND_RESCAN_INTERVAL_MS
+                                while (true) {
+                                    delay(backoffMs)
+                                    val wState = container.walletRepository.state.value
+                                    val nState = container.nodeManager.state.value
+                                    if (!wState.isUnlocked || !nState.isWalletReady) break
+                                    val res = container.walletRepository.syncWallet()
+                                    backoffMs = if (res.isSuccess) {
+                                        BACKGROUND_RESCAN_INTERVAL_MS
+                                    } else {
+                                        (backoffMs * 2L).coerceAtMost(BACKGROUND_RESCAN_MAX_BACKOFF_MS)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        periodicRescanJob?.cancel()
+                        periodicRescanJob = null
                     }
                 } else {
+                    periodicRescanJob?.cancel()
+                    periodicRescanJob = null
                     _fallbackPayout.value = null
                     lastSyncedWalletName = null
+                    lastSyncedTipHash = ""
+                    lastSyncedWasLocalIbd = false
                     lastSyncedMempoolSig = ""
                     lastSyncedUsingElectrum = false
                 }
@@ -598,6 +662,31 @@ class MainViewModel(
                             delay(POOL_STATS_POLL_INTERVAL_MS)
                         }
                     }
+                }
+            }
+        }
+        // First-launch Mainnet pool directory prepopulation (non-blocking, matches scruple PR #70)
+        // and automatic directory refresh when navigating to Mine -> Pool.
+        viewModelScope.launch(ioDispatcher) {
+            combine(
+                _selectedDestination,
+                settingsState.map { it.miningTargetMode to it.poolDirectoryPrepopulated }.distinctUntilChanged(),
+                container.walletRepository.state.map { it.activeNetwork }.distinctUntilChanged(),
+            ) { dest, modePair, net ->
+                Triple(dest, modePair, net)
+            }.collect { (dest, modePair, net) ->
+                val (targetMode, prepopulated) = modePair
+                if (net == Network.MAINNET && !prepopulated && !poolDirectoryPrepopulateAttempted) {
+                    poolDirectoryPrepopulateAttempted = true
+                    container.minerRepository.prepopulateMainnetPoolsIfNeeded()
+                }
+                if (dest == ScrupleDestination.MINER &&
+                    targetMode == MiningTargetMode.POOL &&
+                    net == Network.MAINNET &&
+                    container.minerRepository.poolDirectory.value == null &&
+                    !container.minerRepository.poolDirectoryLoading.value
+                ) {
+                    container.minerRepository.refreshPoolDirectory(net)
                 }
             }
         }
@@ -1240,6 +1329,13 @@ class MainViewModel(
                 return
             }
             if (wallet.isEncrypted) {
+                if (!container.walletRepository.state.value.isUnlocked &&
+                    container.walletRepository.state.value.activeWalletName != wallet.name
+                ) {
+                    viewModelScope.launch(ioDispatcher) {
+                        container.walletRepository.selectLockedWallet(wallet.name)
+                    }
+                }
                 _walletLocal.update {
                     it.copy(
                         activeSheet = WalletSheetMode.UNLOCK,
@@ -1530,6 +1626,8 @@ class MainViewModel(
             val words = runCatching { wallet?.recoveryMnemonicWords() }.getOrNull().orEmpty()
             val unavailableReason = when {
                 wallet == null -> "Unlock a wallet first to back up its recovery phrase."
+                wallet.isSubSeed ->
+                    "This is an isolated SIP-0003 sub-seed wallet (slot #${wallet.subseedIndex ?: 1}) and does not store a 24-word master recovery phrase. Re-derive slot #${wallet.subseedIndex ?: 1} from your primary master wallet or export wallet.json to back it up."
                 words.isEmpty() && !wallet.isHd ->
                     "This is a legacy non-HD wallet and does not have a 24-word recovery phrase. Export wallet.json from the Wallets menu to back it up."
                 words.isEmpty() ->
@@ -1550,13 +1648,37 @@ class MainViewModel(
 
         override fun onRecoverModeChanged(isJson: Boolean) {
             _walletLocal.update {
-                it.copy(onboarding = it.onboarding.copy(recoverTabJson = isJson, errorMessage = null))
+                it.copy(
+                    onboarding = it.onboarding.copy(
+                        recoverTabJson = isJson,
+                        recoverMode = if (isJson) RecoverImportMode.JSON else RecoverImportMode.MNEMONIC,
+                        errorMessage = null,
+                    ),
+                )
+            }
+        }
+
+        override fun onRecoverImportModeChanged(mode: RecoverImportMode) {
+            _walletLocal.update {
+                it.copy(
+                    onboarding = it.onboarding.copy(
+                        recoverMode = mode,
+                        recoverTabJson = mode == RecoverImportMode.JSON,
+                        errorMessage = null,
+                    ),
+                )
             }
         }
 
         override fun onRecoverMnemonicChanged(value: String) {
             _walletLocal.update {
                 it.copy(onboarding = it.onboarding.copy(recoverMnemonicInput = value, errorMessage = null))
+            }
+        }
+
+        override fun onRecoverSubSeedChanged(value: String) {
+            _walletLocal.update {
+                it.copy(onboarding = it.onboarding.copy(recoverSubSeedInput = value, errorMessage = null))
             }
         }
 
@@ -1568,8 +1690,15 @@ class MainViewModel(
 
         override fun onRecoverWalletSubmit() {
             val ob = _walletLocal.value.onboarding
-            val name = ob.walletName.trim().ifBlank { "recovered-wallet" }
-            if (!ob.recoverTabJson && ob.passphrase.isNotEmpty() && ob.passphrase != ob.confirmPassphrase) {
+            val activeMode = if (ob.recoverTabJson && ob.recoverMode == RecoverImportMode.MNEMONIC) {
+                RecoverImportMode.JSON
+            } else {
+                ob.recoverMode
+            }
+            val name = ob.walletName.trim().ifBlank {
+                if (activeMode == RecoverImportMode.SUBSEED) "subseed-wallet" else "recovered-wallet"
+            }
+            if (activeMode != RecoverImportMode.JSON && ob.passphrase.isNotEmpty() && ob.passphrase != ob.confirmPassphrase) {
                 _walletLocal.update {
                     it.copy(onboarding = it.onboarding.copy(errorMessage = "Passphrases do not match"))
                 }
@@ -1579,14 +1708,18 @@ class MainViewModel(
             _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
             viewModelScope.launch {
                 val res = withContext(defaultDispatcher) {
-                    if (ob.recoverTabJson) {
-                        container.walletRepository.importDesktopWalletJson(
+                    when (activeMode) {
+                        RecoverImportMode.JSON -> container.walletRepository.importDesktopWalletJson(
                             name = name,
                             rawJson = ob.recoverJsonInput.trim(),
                             passphrase = ob.passphrase.takeIf { it.isNotEmpty() },
                         )
-                    } else {
-                        container.walletRepository.recoverFromMnemonic(
+                        RecoverImportMode.SUBSEED -> container.walletRepository.recoverFromSubSeed(
+                            name = name,
+                            subSeedToken = ob.recoverSubSeedInput.trim(),
+                            passphrase = ob.passphrase.takeIf { it.isNotEmpty() },
+                        )
+                        RecoverImportMode.MNEMONIC -> container.walletRepository.recoverFromMnemonic(
                             name = name,
                             mnemonic = ob.recoverMnemonicInput.trim(),
                             passphrase = ob.passphrase.takeIf { it.isNotEmpty() },
@@ -1620,6 +1753,208 @@ class MainViewModel(
                     },
                 )
             }
+        }
+
+        override fun onOpenSubSeedProvision() {
+            val ecashSnap = container.ecashRepository.state.value.snapshot
+            val nextIdx = ecashSnap.nextSubseedIndex.coerceAtLeast(1)
+            val provisioned = ecashSnap.provisionedSubseeds.map {
+                ProvisionedSubSeedItemUi(
+                    subseedIndex = it.subseedIndex,
+                    label = it.label,
+                    status = it.status,
+                )
+            }
+            _walletLocal.update {
+                it.copy(
+                    activeSheet = WalletSheetMode.SUBSEED_PROVISION,
+                    onboarding = WalletOnboardingUiState(
+                        subSeedSlotInput = nextIdx.toString(),
+                        ecashSubSeedAllocationConfirmed = ecashSnap.subseedAllocationConfirmed,
+                        ecashNextSubSeedIndex = nextIdx,
+                        ecashProvisionedSubSeeds = provisioned,
+                    ),
+                )
+            }
+        }
+
+        override fun onSubSeedSlotInputChanged(value: String) {
+            val digitsOnly = value.filter { it.isDigit() }.take(10)
+            _walletLocal.update {
+                it.copy(onboarding = it.onboarding.copy(subSeedSlotInput = digitsOnly, errorMessage = null))
+            }
+        }
+
+        override fun onSubSeedLabelInputChanged(value: String) {
+            _walletLocal.update {
+                it.copy(onboarding = it.onboarding.copy(subSeedLabelInput = value, errorMessage = null))
+            }
+        }
+
+        override fun onDeriveSubSeedSubmit() {
+            val slot = _walletLocal.value.onboarding.subSeedSlotInput.trim().toLongOrNull()
+            if (slot == null || slot < 1L) {
+                _walletLocal.update {
+                    it.copy(onboarding = it.onboarding.copy(errorMessage = "Enter a valid sub-seed slot index >= 1"))
+                }
+                return
+            }
+            val label = _walletLocal.value.onboarding.subSeedLabelInput.trim()
+            _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                val res = withContext(defaultDispatcher) {
+                    container.walletRepository.deriveSubSeedToken(slot)
+                }
+                res.fold(
+                    onSuccess = { token ->
+                        // Best-effort record the provisioned slot on the shared eCash companion wallet too.
+                        val ecashState = container.ecashRepository.state.value
+                        if (ecashState.isReady && ecashState.usesSharedWalletSeed && !ecashState.snapshot.isSubSeed && slot <= Int.MAX_VALUE) {
+                            container.ecashRepository.deriveSubSeedToken(slot.toInt())
+                            if (label.isNotEmpty()) {
+                                container.ecashRepository.setSubSeedStatus(slot.toInt(), "ACTIVE", label)
+                            }
+                        }
+                        val updatedSnap = container.ecashRepository.state.value.snapshot
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    derivedSubSeedIndex = slot,
+                                    derivedSubSeedToken = token,
+                                    ecashSubSeedAllocationConfirmed = updatedSnap.subseedAllocationConfirmed,
+                                    ecashNextSubSeedIndex = updatedSnap.nextSubseedIndex.coerceAtLeast(1),
+                                    ecashProvisionedSubSeeds = updatedSnap.provisionedSubseeds.map { s ->
+                                        ProvisionedSubSeedItemUi(s.subseedIndex, s.label, s.status)
+                                    },
+                                    errorMessage = null,
+                                ),
+                            )
+                        }
+                        postToast("Derived SIP-0003 sub-seed slot #$slot")
+                    },
+                    onFailure = { err ->
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Failed to derive sub-seed",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onConfirmEcashSubSeedIndex(minNextIndex: Int) {
+            _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.confirmNextSubSeedIndex(minNextIndex).fold(
+                    onSuccess = { snap ->
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    subSeedSlotInput = snap.nextSubseedIndex.coerceAtLeast(1).toString(),
+                                    ecashSubSeedAllocationConfirmed = snap.subseedAllocationConfirmed,
+                                    ecashNextSubSeedIndex = snap.nextSubseedIndex.coerceAtLeast(1),
+                                    ecashProvisionedSubSeeds = snap.provisionedSubseeds.map { s ->
+                                        ProvisionedSubSeedItemUi(s.subseedIndex, s.label, s.status)
+                                    },
+                                ),
+                            )
+                        }
+                        postToast("Confirmed next sub-seed slot #${snap.nextSubseedIndex}")
+                    },
+                    onFailure = { err ->
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Failed to confirm sub-seed slot index",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onProvisionNextEcashSubSeed() {
+            val label = _walletLocal.value.onboarding.subSeedLabelInput.trim()
+            _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.provisionNextSubSeed(label.ifEmpty { null }).fold(
+                    onSuccess = { res ->
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    subSeedSlotInput = res.snapshot.nextSubseedIndex.coerceAtLeast(1).toString(),
+                                    derivedSubSeedIndex = res.subseedIndex.toLong(),
+                                    derivedSubSeedToken = res.token,
+                                    ecashSubSeedAllocationConfirmed = res.snapshot.subseedAllocationConfirmed,
+                                    ecashNextSubSeedIndex = res.snapshot.nextSubseedIndex.coerceAtLeast(1),
+                                    ecashProvisionedSubSeeds = res.snapshot.provisionedSubseeds.map { s ->
+                                        ProvisionedSubSeedItemUi(s.subseedIndex, s.label, s.status)
+                                    },
+                                    errorMessage = null,
+                                ),
+                            )
+                        }
+                        postToast("Provisioned sub-seed slot #${res.subseedIndex}")
+                    },
+                    onFailure = { err ->
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Failed to provision next sub-seed",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onSetEcashSubSeedStatus(subseedIndex: Int, status: String) {
+            _walletLocal.update { it.copy(onboarding = it.onboarding.copy(isWorking = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.setSubSeedStatus(subseedIndex, status).fold(
+                    onSuccess = { snap ->
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    ecashSubSeedAllocationConfirmed = snap.subseedAllocationConfirmed,
+                                    ecashNextSubSeedIndex = snap.nextSubseedIndex.coerceAtLeast(1),
+                                    ecashProvisionedSubSeeds = snap.provisionedSubseeds.map { s ->
+                                        ProvisionedSubSeedItemUi(s.subseedIndex, s.label, s.status)
+                                    },
+                                ),
+                            )
+                        }
+                        postToast("Slot #$subseedIndex marked $status")
+                    },
+                    onFailure = { err ->
+                        _walletLocal.update {
+                            it.copy(
+                                onboarding = it.onboarding.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Failed to update slot status",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onCopySubSeedToken(token: String) {
+            _clipboardEvents.tryEmit(ClipboardEvent("SIP-0003 Sub-Seed Envelope", token, sensitive = true))
+            postToast("Copied sub-seed envelope (sensitive)")
         }
 
         override fun onUnlockWalletSubmit() {
@@ -1856,6 +2191,9 @@ class MainViewModel(
 
         override fun onOpenFederationDetail(fedId: String) {
             container.ecashRepository.selectFederation(fedId)
+            viewModelScope.launch {
+                container.ecashRepository.refreshPreparedReceiveStatus(fedId)
+            }
             val fed = container.ecashRepository.state.value.snapshot.federations
                 .firstOrNull { it.federationId == fedId }
             val capXsl = fed?.softBalanceCapGrains?.let {
@@ -2084,6 +2422,23 @@ class MainViewModel(
             _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(memoInput = value, errorMessage = null)) }
         }
 
+        override fun onSendLockModeChanged(mode: EcashSendLockMode) {
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(lockMode = mode, errorMessage = null)) }
+        }
+
+        override fun onSendReceiverPkChanged(value: String) {
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(receiverPkInput = value, errorMessage = null)) }
+        }
+
+        override fun onSendHtlcDigestChanged(value: String) {
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(htlcDigestInput = value, errorMessage = null)) }
+        }
+
+        override fun onSendLocktimeSecsChanged(value: String) {
+            val digits = value.filter { it.isDigit() }.take(10)
+            _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(locktimeSecsInput = digits, errorMessage = null)) }
+        }
+
         override fun onSendSubmit() {
             val form = _ecashLocal.value.sendForm
             val fedId = form.selectedFedId ?: container.ecashRepository.state.value.activeFederation?.federationId
@@ -2096,9 +2451,60 @@ class MainViewModel(
                 _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(errorMessage = "Enter a valid positive XSL amount")) }
                 return
             }
+            val locktimeSecs = form.locktimeSecsInput.trim().toLongOrNull() ?: 0L
+            if (form.lockMode != EcashSendLockMode.BEARER) {
+                if (form.receiverPkInput.trim().length != 166) {
+                    _ecashLocal.update {
+                        it.copy(sendForm = it.sendForm.copy(errorMessage = "Enter a valid 83-byte (166 hex) recipient SQIsign public key"))
+                    }
+                    return
+                }
+                if (form.lockMode == EcashSendLockMode.HTLC_SHA256 || form.lockMode == EcashSendLockMode.HTLC_BLAKE3) {
+                    if (form.htlcDigestInput.trim().length != 64) {
+                        _ecashLocal.update {
+                            it.copy(sendForm = it.sendForm.copy(errorMessage = "Enter a valid 32-byte (64 hex) HTLC payment hash"))
+                        }
+                        return
+                    }
+                    if (locktimeSecs <= 0L) {
+                        _ecashLocal.update {
+                            it.copy(sendForm = it.sendForm.copy(errorMessage = "HTLC refund timeout must be > 0 seconds"))
+                        }
+                        return
+                    }
+                }
+            }
             _ecashLocal.update { it.copy(sendForm = it.sendForm.copy(isProving = true, errorMessage = null)) }
             viewModelScope.launch {
-                container.ecashRepository.send(fedId, amountGrains, form.memoInput).fold(
+                val sendRes = when (form.lockMode) {
+                    EcashSendLockMode.BEARER -> container.ecashRepository.send(fedId, amountGrains, form.memoInput)
+                    EcashSendLockMode.P2PK -> container.ecashRepository.sendP2pk(
+                        fedIdHex = fedId,
+                        amountGrains = amountGrains,
+                        receiverPkHex = form.receiverPkInput,
+                        locktimeOffsetSecs = locktimeSecs,
+                        memo = form.memoInput,
+                    )
+                    EcashSendLockMode.HTLC_SHA256 -> container.ecashRepository.sendHtlc(
+                        fedIdHex = fedId,
+                        amountGrains = amountGrains,
+                        hashAlg = EcashHtlcHashAlg.SHA256,
+                        digestHex = form.htlcDigestInput,
+                        receiverPkHex = form.receiverPkInput,
+                        locktimeOffsetSecs = locktimeSecs,
+                        memo = form.memoInput,
+                    )
+                    EcashSendLockMode.HTLC_BLAKE3 -> container.ecashRepository.sendHtlc(
+                        fedIdHex = fedId,
+                        amountGrains = amountGrains,
+                        hashAlg = EcashHtlcHashAlg.BLAKE3,
+                        digestHex = form.htlcDigestInput,
+                        receiverPkHex = form.receiverPkInput,
+                        locktimeOffsetSecs = locktimeSecs,
+                        memo = form.memoInput,
+                    )
+                }
+                sendRes.fold(
                     onSuccess = { res ->
                         _ecashLocal.update {
                             it.copy(
@@ -2213,6 +2619,94 @@ class MainViewModel(
                                 ),
                             )
                         }
+                    },
+                )
+            }
+        }
+
+        override fun onReceiveHtlcPreimageChanged(value: String) {
+            _ecashLocal.update {
+                it.copy(receiveForm = it.receiveForm.copy(htlcPreimageInput = value, errorMessage = null))
+            }
+        }
+
+        override fun onReceiveHtlcClaimSubmit() {
+            val form = _ecashLocal.value.receiveForm
+            val raw = form.tokenInput.trim()
+            val preimage = form.htlcPreimageInput.trim()
+            if (raw.isEmpty() || preimage.length != 64) return
+            _ecashLocal.update { it.copy(receiveForm = it.receiveForm.copy(isSwapping = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.receiveHtlcClaim(raw, preimage).fold(
+                    onSuccess = { res ->
+                        val msg = "Claimed HTLC ℈${ScrupleConstants.formatXsl(res.amountGrains, true)} XSL"
+                        _ecashLocal.update {
+                            it.copy(
+                                activeSheet = EcashSheetMode.NONE,
+                                receiveForm = EcashReceiveFormUiState(),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                receiveForm = it.receiveForm.copy(
+                                    isSwapping = false,
+                                    errorMessage = err.message ?: "Couldn't claim HTLC payment",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onReceiveHtlcRefundSubmit() {
+            val raw = _ecashLocal.value.receiveForm.tokenInput.trim()
+            if (raw.isEmpty()) return
+            _ecashLocal.update { it.copy(receiveForm = it.receiveForm.copy(isSwapping = true, errorMessage = null)) }
+            viewModelScope.launch {
+                container.ecashRepository.receiveHtlcRefund(raw).fold(
+                    onSuccess = { res ->
+                        val msg = "Refunded ℈${ScrupleConstants.formatXsl(res.amountGrains, true)} XSL to your balance"
+                        _ecashLocal.update {
+                            it.copy(
+                                activeSheet = EcashSheetMode.NONE,
+                                receiveForm = EcashReceiveFormUiState(),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                receiveForm = it.receiveForm.copy(
+                                    isSwapping = false,
+                                    errorMessage = err.message ?: "Couldn't refund locked token",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onReceivePreparedWhileLockedSubmit(rawToken: String) {
+            val raw = rawToken.trim()
+            if (raw.isEmpty()) return
+            viewModelScope.launch {
+                container.ecashRepository.receivePreparedWhileLocked(raw).fold(
+                    onSuccess = { res ->
+                        val msg = "Claimed ℈${ScrupleConstants.formatXsl(res.amountGrains, true)} XSL (seedless; ${res.remainingAvailableCount} secret(s) left)"
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        postToast(err.message ?: "Couldn't claim prepared eCash while locked")
                     },
                 )
             }
@@ -2908,6 +3402,236 @@ class MainViewModel(
                 )
             }
         }
+
+        override fun onCheckSentHtlcPreimage(sentId: String) {
+            _ecashLocal.update {
+                it.copy(
+                    sentTokenDetail = it.sentTokenDetail.copy(
+                        isWorking = true,
+                        errorMessage = null,
+                    ),
+                )
+            }
+            viewModelScope.launch {
+                container.ecashRepository.checkSentHtlcPreimage(sentId).fold(
+                    onSuccess = { status ->
+                        val msg = if (status.isClaimed) {
+                            "Claimed HTLC preimage disclosed & verified"
+                        } else {
+                            "HTLC status: ${status.status}"
+                        }
+                        _ecashLocal.update {
+                            it.copy(
+                                sentTokenDetail = it.sentTokenDetail.copy(
+                                    isWorking = false,
+                                    preimageStatus = status.status,
+                                    disclosedPreimageHex = status.preimageHex,
+                                    statusMessage = msg,
+                                    errorMessage = null,
+                                ),
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                sentTokenDetail = it.sentTokenDetail.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Couldn't check HTLC preimage",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onCopyDisclosedPreimage(preimageHex: String) {
+            _clipboardEvents.tryEmit(ClipboardEvent("HTLC Preimage", preimageHex, sensitive = true))
+            postToast("Copied HTLC preimage")
+        }
+
+        override fun onRefundSentLockedToken(token: String) {
+            _ecashLocal.update {
+                it.copy(
+                    sentTokenDetail = it.sentTokenDetail.copy(
+                        isWorking = true,
+                        statusMessage = null,
+                        errorMessage = null,
+                    ),
+                )
+            }
+            viewModelScope.launch {
+                container.ecashRepository.receiveHtlcRefund(token).fold(
+                    onSuccess = { res ->
+                        val msg = "Refunded ℈${ScrupleConstants.formatXsl(res.amountGrains, true)} XSL back to your balance"
+                        _ecashLocal.update {
+                            it.copy(
+                                sentTokenDetail = it.sentTokenDetail.copy(
+                                    isWorking = false,
+                                    statusMessage = msg,
+                                    errorMessage = null,
+                                ),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                sentTokenDetail = it.sentTokenDetail.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Couldn't refund locked token",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onPrepareReceiveSecrets(fedId: String) {
+            _ecashLocal.update {
+                it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null))
+            }
+            viewModelScope.launch {
+                container.ecashRepository.prepareReceiveSecrets(fedId).fold(
+                    onSuccess = { status ->
+                        val msg = "Seedless receive pool ready (${status.availableSecretCount} secret(s))"
+                        _ecashLocal.update {
+                            it.copy(
+                                fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                fedDetail = it.fedDetail.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Couldn't prepare receive secrets",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onRecoverPreparedPending(fedId: String?) {
+            val unlocked = container.ecashRepository.state.value.isReady
+            if (unlocked) {
+                _ecashLocal.update {
+                    it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null))
+                }
+            }
+            viewModelScope.launch {
+                container.ecashRepository.recoverPreparedPending(fedId).fold(
+                    onSuccess = { status ->
+                        if (unlocked && status.pendingReceiptCount > 0) {
+                            container.ecashRepository.absorbPreparedReceipts().fold(
+                                onSuccess = { absorbed ->
+                                    val msg = if (absorbed.importedCount > 0) {
+                                        "Recovered & imported ${absorbed.importedCount} seedless receipt(s) (+℈${ScrupleConstants.formatXsl(absorbed.totalImportedGrains, true)} XSL)"
+                                    } else {
+                                        "Prepared receive recovery complete (${status.pendingWalCount} pending swap(s))"
+                                    }
+                                    _ecashLocal.update {
+                                        it.copy(
+                                            fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                            bannerMessage = msg,
+                                            bannerIsError = false,
+                                        )
+                                    }
+                                    postToast(msg)
+                                },
+                                onFailure = { err ->
+                                    val msg = err.message ?: "Recovered pending swap, but couldn't import receipts"
+                                    _ecashLocal.update {
+                                        it.copy(fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = msg))
+                                    }
+                                    postToast(msg)
+                                },
+                            )
+                        } else {
+                            val msg = when {
+                                status.pendingReceiptCount > 0 ->
+                                    "Recovered ${status.pendingReceiptCount} seedless receipt(s) — unlock wallet to import"
+                                status.pendingWalCount == 0 ->
+                                    "Pending seedless swap recovery complete"
+                                else ->
+                                    "${status.pendingWalCount} pending swap(s) still awaiting mint confirmation"
+                            }
+                            if (unlocked) {
+                                _ecashLocal.update {
+                                    it.copy(
+                                        fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                        bannerMessage = msg,
+                                        bannerIsError = false,
+                                    )
+                                }
+                            }
+                            postToast(msg)
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Couldn't recover pending seedless swap"
+                        if (unlocked) {
+                            _ecashLocal.update {
+                                it.copy(fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = msg))
+                            }
+                        }
+                        postToast(msg)
+                    },
+                )
+            }
+        }
+
+        override fun onAbsorbPreparedReceipts() {
+            _ecashLocal.update {
+                it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null))
+            }
+            viewModelScope.launch {
+                container.ecashRepository.absorbPreparedReceipts().fold(
+                    onSuccess = { res ->
+                        val msg = if (res.importedCount > 0) {
+                            "Imported ${res.importedCount} prepared receipt(s) (+℈${ScrupleConstants.formatXsl(res.totalImportedGrains, true)} XSL)"
+                        } else {
+                            "No pending prepared receipts to import"
+                        }
+                        _ecashLocal.update {
+                            it.copy(
+                                fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                bannerMessage = msg,
+                                bannerIsError = false,
+                            )
+                        }
+                        postToast(msg)
+                    },
+                    onFailure = { err ->
+                        _ecashLocal.update {
+                            it.copy(
+                                fedDetail = it.fedDetail.copy(
+                                    isWorking = false,
+                                    errorMessage = err.message ?: "Couldn't import prepared receipts",
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        override fun onCopyOwnSqisignPubkey(pubkeyHex: String) {
+            _clipboardEvents.tryEmit(ClipboardEvent("eCash SQIsign Public Key", pubkeyHex, sensitive = false))
+            postToast("Copied your eCash SQIsign public key")
+        }
     }
 
     private suspend fun runAutoRecoverPending() {
@@ -2915,6 +3639,12 @@ class MainViewModel(
     }
 
     private suspend fun runRecoverPending(userInitiated: Boolean) {
+        if (container.ecashRepository.state.value.preparedReceiveStatus.pendingWalCount > 0) {
+            container.ecashRepository.recoverPreparedPending()
+            if (container.ecashRepository.state.value.preparedReceiveStatus.pendingReceiptCount > 0) {
+                container.ecashRepository.absorbPreparedReceipts()
+            }
+        }
         container.ecashRepository.recoverPending().fold(
             onSuccess = { res ->
                 val summary = formatRecoverySummaryMessage(res)
@@ -5056,6 +5786,90 @@ class MainViewModel(
         onOpenPoolsDirectory = {
             _openUrlEvents.tryEmit(PoolProtocol.POOLS_DIRECTORY_URL)
         },
+        onRefreshPoolDirectory = {
+            val activeNet = container.walletRepository.state.value.activeNetwork
+            if (activeNet != Network.MAINNET) {
+                postToast("Live pool directory is available on Mainnet only")
+            } else {
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.refreshPoolDirectory(activeNet).onFailure { err ->
+                        postToast(err.message ?: "Failed to refresh pool directory")
+                    }
+                }
+            }
+        },
+        onPickDecentralizedPool = {
+            val activeNet = container.walletRepository.state.value.activeNetwork
+            if (activeNet != Network.MAINNET) {
+                postToast("Live pool directory is available on Mainnet only")
+            } else if (!container.minerRepository.isActive) {
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.pickAndSelectDecentralizedPool().fold(
+                        onSuccess = { saved ->
+                            postToast("Selected decentralized pool '${saved.name}'")
+                        },
+                        onFailure = { err ->
+                            postToast(err.message ?: "No decentralized pool available")
+                        },
+                    )
+                }
+            }
+        },
+        onSyncRecommendedPools = {
+            val activeNet = container.walletRepository.state.value.activeNetwork
+            if (activeNet != Network.MAINNET) {
+                postToast("Live pool directory is available on Mainnet only")
+            } else if (!container.minerRepository.isActive) {
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.syncRecommendedDirectoryPools().fold(
+                        onSuccess = { added ->
+                            postToast(
+                                if (added > 0) "Added $added recommended pool(s) to Saved Pools"
+                                else "All recommended pools are already saved",
+                            )
+                        },
+                        onFailure = { err ->
+                            postToast(err.message ?: "Failed to sync recommended pools")
+                        },
+                    )
+                }
+            }
+        },
+        onToggleDirectoryUnder25Filter = { under25Only ->
+            _poolLocal.update { it.copy(directoryFilterUnder25Only = under25Only) }
+        },
+        onUseDirectoryPool = { entryId ->
+            if (container.walletRepository.state.value.activeNetwork == Network.MAINNET &&
+                !container.minerRepository.isActive
+            ) {
+                val entry = container.minerRepository.poolDirectory.value?.pools
+                    ?.firstOrNull { it.id == entryId }
+                if (entry != null) {
+                    viewModelScope.launch(ioDispatcher) {
+                        container.minerRepository.saveDirectoryPool(entry, selectAsActive = true).fold(
+                            onSuccess = { saved -> postToast("Switched active pool to '${saved.name}'") },
+                            onFailure = { err -> postToast(err.message ?: "Failed to select pool") },
+                        )
+                    }
+                }
+            }
+        },
+        onSaveDirectoryPool = { entryId ->
+            if (container.walletRepository.state.value.activeNetwork == Network.MAINNET &&
+                !container.minerRepository.isActive
+            ) {
+                val entry = container.minerRepository.poolDirectory.value?.pools
+                    ?.firstOrNull { it.id == entryId }
+                if (entry != null) {
+                    viewModelScope.launch(ioDispatcher) {
+                        container.minerRepository.saveDirectoryPool(entry, selectAsActive = false).fold(
+                            onSuccess = { saved -> postToast("Saved pool '${saved.name}'") },
+                            onFailure = { err -> postToast(err.message ?: "Failed to save pool") },
+                        )
+                    }
+                }
+            }
+        },
     )
 
     // -----------------------------------------------------------------------
@@ -5282,6 +6096,9 @@ class MainViewModel(
                 lastSyncedTipHeight = -1L
                 vaultUtxosCache.clear()
                 vaultBalancesCache.value = emptyMap()
+            }
+            if (network != Network.MAINNET) {
+                container.minerRepository.clearPoolDirectoryCache()
             }
 
             withContext(ioDispatcher) {
@@ -5781,6 +6598,11 @@ class MainViewModel(
             } else {
                 0
             }
+            val resolvedSubSeedIdx = if (isActive && activeWalletData != null) {
+                activeWalletData.subseedIndex?.toInt()
+            } else {
+                fileInfo.subseedIndex
+            }
             WalletSummaryUi(
                 id = fileInfo.name,
                 name = fileInfo.name,
@@ -5789,6 +6611,8 @@ class MainViewModel(
                 isActive = isActive,
                 receiveKeyCount = recvCount,
                 changeKeyCount = chgCount,
+                isSubSeed = resolvedSubSeedIdx != null,
+                subseedIndex = resolvedSubSeedIdx,
             )
         }
         val activeSummary = if (repo.isUnlocked) wallets.firstOrNull { it.isActive } else null
@@ -5990,6 +6814,8 @@ class MainViewModel(
                 unspentNoteCount = fed.unspentNoteCount,
                 softBalanceCapGrains = fed.softBalanceCapGrains,
                 isSelected = fed.federationId == selectedFedId,
+                supportedLockTags = fed.supportedLockTags,
+                htlcPreimageDisclosure = fed.htlcPreimageDisclosure,
             )
         }
 
@@ -6055,6 +6881,10 @@ class MainViewModel(
                 createdLabel = createdLabel,
                 state = st.state,
                 hasLockDescriptor = st.hasLockDescriptor,
+                lockType = st.lockType,
+                lockTag = st.lockTag,
+                htlcDigestHex = st.htlcDigestHex,
+                locktime = st.locktime,
             )
         }
 
@@ -6230,7 +7060,13 @@ class MainViewModel(
             busyMessage = repo.busyMessage,
             networkLabel = repo.network.name,
             usesSharedWalletSeed = repo.usesSharedWalletSeed,
+            isSubSeed = snap.isSubSeed,
+            subseedIndex = snap.subseedIndex,
             sqisignPubkeyHex = snap.sqisignPubkeyHex,
+            preparedAvailableCount = repo.preparedReceiveStatus.availableSecretCount,
+            preparedPendingReceiptCount = repo.preparedReceiveStatus.pendingReceiptCount,
+            preparedPendingWalCount = repo.preparedReceiveStatus.pendingWalCount,
+            preparedPendingTotalGrains = repo.preparedReceiveStatus.pendingReceiptsTotalGrains,
             totalUnspentGrains = snap.totalUnspentGrains,
             totalPendingSendGrains = snap.totalPendingSendGrains,
             totalPendingMeltGrains = snap.totalPendingMeltGrains,
@@ -7159,12 +7995,51 @@ class MainViewModel(
             !selectedPool.isUnencryptedRemote &&
             local.walletStatsOptInUrl != selectedPool.url
 
+        val savedUrlKeys = savedPoolsUi.map { PoolDirectoryLogic.canonicalPoolUrlKey(it.url) }.toHashSet()
+        val activeUrlKey = selectedPool?.url?.let { PoolDirectoryLogic.canonicalPoolUrlKey(it) }
+        val dirSnap = poolBundle.directory.snapshot
+        val directoryUi = PoolDirectoryUiState(
+            entries = dirSnap?.pools.orEmpty().map { entry ->
+                val urlKey = PoolDirectoryLogic.canonicalPoolUrlKey(entry.wsUrl)
+                PoolDirectoryEntryUi(
+                    id = entry.id,
+                    name = entry.name,
+                    wsUrl = entry.wsUrl,
+                    regionLabel = entry.regionLabel,
+                    feeBps = entry.feeBps,
+                    minPayoutGrains = entry.minPayoutGrains,
+                    networkSharePct = entry.stats.networkSharePct,
+                    hashrateHps = entry.stats.hashrateHps,
+                    workers = entry.stats.workers,
+                    decentralizationScore = entry.decentralization.score,
+                    isRecommended = entry.isDecentralizationRecommended,
+                    isOnline = entry.isOnline,
+                    isTls = entry.tls,
+                    isSaved = urlKey in savedUrlKeys,
+                    isActive = activeUrlKey != null && urlKey == activeUrlKey,
+                    cautionReason = entry.decentralization.cautionReasons.firstOrNull(),
+                )
+            },
+            recommendedCount = dirSnap?.recommendedPools?.size ?: 0,
+            onlineCount = dirSnap?.decentralization?.onlinePoolCount ?: 0,
+            riskLevel = dirSnap?.decentralization?.riskLevel ?: "healthy",
+            hhiNetwork = dirSnap?.decentralization?.hhiNetwork ?: 0,
+            soloUnknownSharePct = dirSnap?.decentralization?.soloUnknownSharePct ?: 0.0,
+            alertTitle = dirSnap?.decentralization?.alerts?.firstOrNull()?.title,
+            alertMessage = dirSnap?.decentralization?.alerts?.firstOrNull()?.message,
+            filterUnder25Only = local.directoryFilterUnder25Only,
+            isLoading = poolBundle.directory.loading,
+            hasLoaded = dirSnap != null,
+            errorMessage = poolBundle.directory.error,
+        )
+
         val poolUiState = PoolMinerUiState(
             savedPools = savedPoolsUi,
             selectedPoolId = selectedPool?.id,
             defaultWalletPayoutAddress = defaultWalletPoolAddr,
             editorOpen = local.editorOpen,
             editorDraft = draftUi,
+            directory = directoryUi,
             isPoolSessionActive = isPoolActive,
             connectedWs = ws?.connected == true,
             plaintextWs = (ws?.plaintextWs == true) || (selectedPool?.isUnencryptedRemote == true),
@@ -7588,6 +8463,7 @@ class MainViewModel(
     private data class NodeSyncSignal(
         val isConnected: Boolean,
         val height: Long,
+        val tipHash: String = "",
         val activeProfileId: String?,
         val effectiveNetwork: String?,
         val mempoolTxSignature: String = "",
@@ -7632,6 +8508,13 @@ class MainViewModel(
         val draftWorker: String = PoolProtocol.DEFAULT_WORKER_NAME,
         val draftCustomAddress: String = "",
         val walletStatsOptInUrl: String? = null,
+        val directoryFilterUnder25Only: Boolean = true,
+    )
+
+    private data class PoolDirectoryBundle(
+        val snapshot: PoolDirectorySnapshot? = null,
+        val error: String? = null,
+        val loading: Boolean = false,
     )
 
     private data class PoolStatsBundle(
@@ -7639,6 +8522,7 @@ class MainViewModel(
         val error: String? = null,
         val refreshing: Boolean = false,
         val local: PoolLocalState = PoolLocalState(),
+        val directory: PoolDirectoryBundle = PoolDirectoryBundle(),
     )
 
     private data class MinerBaseInputs(
@@ -7674,6 +8558,8 @@ class MainViewModel(
 
     companion object {
         private const val POOL_STATS_POLL_INTERVAL_MS = 20_000L
+        private const val BACKGROUND_RESCAN_INTERVAL_MS = 45_000L
+        private const val BACKGROUND_RESCAN_MAX_BACKOFF_MS = 300_000L
 
         private val SENSITIVE_SHEETS = setOf(
             WalletSheetMode.CREATE,
@@ -7683,6 +8569,7 @@ class MainViewModel(
             WalletSheetMode.UNLOCK,
             WalletSheetMode.ENCRYPT,
             WalletSheetMode.RENAME,
+            WalletSheetMode.SUBSEED_PROVISION,
         )
 
         private val SENSITIVE_ECASH_SHEETS = setOf(

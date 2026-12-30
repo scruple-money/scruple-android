@@ -419,6 +419,55 @@ class WalletRepository(
         }
     }
 
+    /**
+     * Create or recover an isolated SIP-0003 sub-wallet from a portable `xslsubA...` envelope.
+     */
+    suspend fun recoverFromSubSeed(
+        name: String,
+        subSeedToken: String,
+        passphrase: String? = null,
+        gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
+    ): Result<WalletFileInfo> = mutex.withLock {
+        runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
+            val (wallet, info) = walletStore.importWalletFromSubSeed(name, subSeedToken, passphrase, gapLimit)
+            val session = UnlockedWalletSession(
+                name = info.name,
+                file = info.file,
+                encrypted = info.encrypted,
+                wallet = wallet,
+                passphraseChars = passphrase?.takeIf { it.isNotEmpty() }?.toCharArray(),
+            )
+            replaceSessionLocked(session)
+            hasInitialized = true
+            explicitlyLockedByUser = false
+            settingsRepository.setActiveWalletFilename(info.name)
+            knownUsedHashes.clear()
+            val wallets = walletStore.listWallets()
+            _state.value = buildUnlockedStateLocked(
+                wallets = wallets,
+                session = session,
+                utxos = emptyList(),
+                history = emptyList(),
+                lastError = null,
+            )
+            info
+        }.onFailure { err ->
+            _state.update { it.copy(lastError = err.message ?: "Failed to import SIP-0003 sub-seed wallet") }
+        }
+    }
+
+    /**
+     * Derive a deterministic SIP-0003 `xslsubA...` envelope for child slot [slotIndex] (`>= 1`)
+     * from the currently unlocked primary HD wallet. Refuses sub-seed and legacy non-HD wallets.
+     */
+    suspend fun deriveSubSeedToken(slotIndex: Long): Result<String> = mutex.withLock {
+        runCatchingCancelSafe {
+            val session = requireUnlockedSessionLocked()
+            session.wallet.deriveSubSeedToken(slotIndex)
+        }
+    }
+
     /** Import an existing desktop `wallet.json` (encrypted v1 envelope or plaintext). */
     suspend fun importDesktopWalletJson(
         name: String,
@@ -517,6 +566,39 @@ class WalletRepository(
         )
     }
 
+    /**
+     * Switch the selected locked wallet without unlocking it, so the locked unlock card and
+     * wallet-scoped prepared-receive status immediately reflect the chosen wallet (and clear any
+     * previously selected wallet's prepared-receive pool).
+     */
+    suspend fun selectLockedWallet(name: String): Result<WalletRepoState> = mutex.withLock {
+        runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
+            val wallets = walletStore.listWallets()
+            val target = wallets.firstOrNull { it.name == name }
+                ?: throw IllegalArgumentException("Wallet '$name' not found")
+            if (_state.value.isUnlocked) {
+                throw IllegalStateException("Cannot select locked wallet while another wallet is unlocked")
+            }
+            settingsRepository.setActiveWalletFilename(target.name)
+            val network = resolveActiveNetwork()
+            val updated = WalletRepoState(
+                isInitialized = true,
+                wallets = wallets,
+                activeWalletName = target.name,
+                isLocked = true,
+                isEncrypted = target.encrypted,
+                activeWallet = null,
+                activeNetwork = network,
+                coinbaseMaturity = resolveCoinbaseMaturity(network),
+                feePresets = nodeManager.state.value.feeTiers.toCore(),
+                dsProofs = nodeManager.state.value.dsProofs,
+            )
+            _state.value = updated
+            updated
+        }
+    }
+
     /** Encrypt an unencrypted wallet or rotate the Argon2id + ChaCha20-Poly1305 passphrase. */
     suspend fun encryptOrChangePassphrase(
         currentPassphrase: String? = null,
@@ -583,6 +665,7 @@ class WalletRepository(
                                 ecash.renameDirectory(dirs.first), ecash.renameDirectory(dirs.second),
                             )
                             store.moveWalletFile(source.file, target.file)
+                            ecash.updatePreparedIndexForRename(source.name, target.name, dirs?.second)
                             settingsRepository.finishWalletRename(record, committed = true)
                         } catch (failure: Throwable) {
                             try {
@@ -642,8 +725,16 @@ class WalletRepository(
                 val old = store.renameFile(record.oldFile)
                 val new = store.renameFile(record.newFile)
                 check(old.isFile xor new.isFile) { "Ambiguous interrupted wallet rename; files were preserved" }
-                reconcileEcashRenameLocked(ecash, record, committed = new.isFile)
-                settingsRepository.finishWalletRename(record, committed = new.isFile)
+                val committed = new.isFile
+                reconcileEcashRenameLocked(ecash, record, committed = committed)
+                if (committed) {
+                    ecash.updatePreparedIndexForRename(
+                        oldWalletName = old.nameWithoutExtension,
+                        newWalletName = new.nameWithoutExtension,
+                        newEcashDirName = record.newEcashDirectory,
+                    )
+                }
+                settingsRepository.finishWalletRename(record, committed = committed)
             }
         }
     }
@@ -664,6 +755,9 @@ class WalletRepository(
         runCatchingCancelSafe {
             check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
             val deleted = walletStore.deleteWallet(name)
+            if (deleted) {
+                ecashRepository?.forgetWalletPreparedIndex(name)
+            }
             val wallets = walletStore.listWallets()
             if (_state.value.activeWalletName == name) {
                 clearSessionLocked()

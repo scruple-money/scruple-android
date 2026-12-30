@@ -59,6 +59,21 @@ object Blake3 {
         return hasher.finalizeHash()
     }
 
+    /**
+     * Scruple domain-separated BLAKE3-XOF (`finalize_xof()`):
+     * `BLAKE3_XOF(domain_ascii || parts...)[0..outLen]`.
+     * Matches Rust `blake3::Hasher::new()...finalize_xof().fill(&mut out)`.
+     */
+    fun domainXof(domain: String, outLen: Int, vararg parts: ByteArray): ByteArray {
+        require(outLen >= 0) { "BLAKE3 XOF outLen must be non-negative" }
+        val hasher = Hasher()
+        hasher.update(domain.toByteArray(Charsets.US_ASCII))
+        for (p in parts) {
+            hasher.update(p)
+        }
+        return hasher.finalizeXof(outLen)
+    }
+
     class Hasher {
         private var chunkState = ChunkState(IV.copyOf(), 0L, 0)
         private val cvStack = Array(54) { IntArray(8) }
@@ -86,7 +101,9 @@ object Blake3 {
 
         fun updateAscii(s: String): Hasher = update(s.toByteArray(Charsets.US_ASCII))
 
-        fun finalizeHash(): ByteArray {
+        fun finalizeHash(): ByteArray = finalizeXof(OUT_LEN)
+
+        fun finalizeXof(outLen: Int): ByteArray {
             var output = chunkState.output()
             var parentNodesRemaining = cvStackLen
             while (parentNodesRemaining > 0) {
@@ -98,7 +115,7 @@ object Blake3 {
                     flags = 0,
                 )
             }
-            return output.rootOutputBytes(OUT_LEN)
+            return output.rootOutputBytes(outLen)
         }
 
         private fun addChunkChainingValue(firstCv: IntArray, totalChunks: Long) {

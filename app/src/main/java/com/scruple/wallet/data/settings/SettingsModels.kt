@@ -42,6 +42,7 @@ data class AppSettings(
     val minerPreferences: MinerPreferences = MinerPreferences(),
     val poolProfiles: List<SavedPoolProfile> = emptyList(),
     val activePoolId: String? = null,
+    val poolDirectoryPrepopulated: Boolean = false,
     val miningTargetMode: MiningTargetMode = MiningTargetMode.SOLO,
     val electrumFallbackEnabled: Boolean = true,
 )

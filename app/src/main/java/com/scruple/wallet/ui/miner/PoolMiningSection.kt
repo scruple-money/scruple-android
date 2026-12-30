@@ -26,11 +26,14 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -983,5 +986,274 @@ private fun formatCompactCount(n: Long): String {
         safe >= 1_000_000L -> String.format(Locale.US, "%.1fM", safe / 1_000_000.0)
         safe >= 1_000L -> String.format(Locale.US, "%.1fK", safe / 1_000.0)
         else -> safe.toString()
+    }
+}
+
+/**
+ * Live decentralized pool directory card powered by `https://pools.scruple.money/api/v1/pools`,
+ * matching `scruple` PR #70 (network decentralization KPIs, `<25%` share filter, inverse-share
+ * weighted pool picker, and 1-tap Use/Save).
+ */
+@Composable
+internal fun PoolDirectoryCard(
+    state: MinerUiState,
+    actions: MinerActions,
+) {
+    val semantic = MaterialTheme.scrupleColors
+    val dir = state.pool.directory
+    val editable = !state.isRunningOrPaused
+
+    ScrupleCard {
+        SectionHeader(
+            title = "Recommended Pools",
+            trailingContent = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val riskTone = when (dir.riskLevel.lowercase()) {
+                        "healthy", "low" -> StatusTone.POSITIVE
+                        "caution", "moderate", "elevated" -> StatusTone.WARNING
+                        "critical", "high" -> StatusTone.NEGATIVE
+                        else -> StatusTone.MUTED
+                    }
+                    if (dir.hasLoaded) {
+                        StatusPill(
+                            text = "${dir.recommendedCount} rec · ${dir.riskLevel.uppercase()}",
+                            tone = riskTone,
+                        )
+                    }
+                    IconButton(
+                        onClick = actions.onRefreshPoolDirectory,
+                        enabled = !dir.isLoading,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        if (dir.isLoading) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = "Refresh pool directory",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            },
+        )
+
+        Spacer(modifier = Modifier.height(ScrupleSpacing.xs))
+
+        Text(
+            text = "Live telemetry from pools.scruple.money — prefer smaller online TLS pools under 25% network share.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (dir.hasLoaded) {
+            Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+            ) {
+                PoolMetricCell(
+                    label = "ONLINE POOLS",
+                    value = "${dir.onlineCount}",
+                    subValue = "${dir.recommendedCount} under 25%",
+                    modifier = Modifier.weight(1f),
+                )
+                PoolMetricCell(
+                    label = "HHI / SOLO",
+                    value = if (dir.hhiNetwork > 0) "${dir.hhiNetwork}" else "—",
+                    subValue = String.format(Locale.US, "%.0f%% solo/other", dir.soloUnknownSharePct),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        if (!dir.alertTitle.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(ScrupleRadius.md))
+                    .background(semantic.warning.copy(alpha = ScrupleColors.BadgeTintAlpha))
+                    .padding(ScrupleSpacing.sm),
+                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = semantic.warning,
+                    modifier = Modifier.size(16.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = dir.alertTitle,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = semantic.warning,
+                    )
+                    if (!dir.alertMessage.isNullOrBlank()) {
+                        Text(
+                            text = dir.alertMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(ScrupleSpacing.sm))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = actions.onPickDecentralizedPool,
+                enabled = editable && !dir.isLoading,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+                contentPadding = PaddingValues(horizontal = ScrupleSpacing.md, vertical = 8.dp),
+                modifier = Modifier.weight(1.2f),
+            ) {
+                Icon(Icons.Outlined.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.size(ScrupleSpacing.xs))
+                Text("Pick Decentralized", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = actions.onSyncRecommendedPools,
+                enabled = editable && !dir.isLoading && dir.recommendedCount > 0,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+                contentPadding = PaddingValues(horizontal = ScrupleSpacing.sm, vertical = 8.dp),
+                modifier = Modifier.weight(0.9f),
+            ) {
+                Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.size(4.dp))
+                Text("Sync All", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        if (dir.entries.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(ScrupleSpacing.xs))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = dir.filterUnder25Only,
+                    onClick = { actions.onToggleDirectoryUnder25Filter(!dir.filterUnder25Only) },
+                    label = { Text("<25% Share Only") },
+                )
+                Text(
+                    text = "${dir.entries.count { !dir.filterUnder25Only || it.isRecommended }} shown",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            val visible = dir.entries.filter { !dir.filterUnder25Only || it.isRecommended }.take(8)
+            Spacer(modifier = Modifier.height(ScrupleSpacing.xs))
+            Column(verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs)) {
+                visible.forEach { entry ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ScrupleRadius.md))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                            .border(
+                                1.dp,
+                                if (entry.isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f) else semantic.hairline,
+                                RoundedCornerShape(ScrupleRadius.md),
+                            )
+                            .padding(horizontal = ScrupleSpacing.md, vertical = ScrupleSpacing.sm),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = entry.name,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (entry.isRecommended) {
+                                    StatusPill(text = "Score ${entry.decentralizationScore}", tone = StatusTone.POSITIVE)
+                                } else if (!entry.isOnline) {
+                                    StatusPill(text = "Offline", tone = StatusTone.MUTED)
+                                } else {
+                                    StatusPill(text = "Caution", tone = StatusTone.WARNING)
+                                }
+                            }
+                            Text(
+                                text = buildString {
+                                    append(String.format(Locale.US, "%.1f%% share · %.2f%% fee", entry.networkSharePct, entry.feeBps / 100.0))
+                                    if (entry.regionLabel.isNotBlank()) append(" · ${entry.regionLabel}")
+                                    if (entry.workers > 0) append(" · ${entry.workers}w")
+                                },
+                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!entry.cautionReason.isNullOrBlank()) {
+                                Text(
+                                    text = entry.cautionReason,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = semantic.warning,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        if (editable) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (!entry.isSaved) {
+                                    TextButton(
+                                        onClick = { actions.onSaveDirectoryPool(entry.id) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    ) {
+                                        Text("Save")
+                                    }
+                                }
+                                TextButton(
+                                    onClick = { actions.onUseDirectoryPool(entry.id) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) {
+                                    Text(if (entry.isActive) "Active" else "Use")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!dir.errorMessage.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(ScrupleSpacing.xs))
+            Text(
+                text = "Directory unavailable: ${dir.errorMessage}",
+                style = MaterialTheme.typography.bodySmall,
+                color = semantic.warning,
+            )
+        } else if (!dir.isLoading) {
+            Spacer(modifier = Modifier.height(ScrupleSpacing.xs))
+            Text(
+                text = "Tap Refresh or Pick Decentralized to fetch live recommended Mainnet pools.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }

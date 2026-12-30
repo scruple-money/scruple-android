@@ -40,7 +40,20 @@ enum class WalletSheetMode {
     ENCRYPT,
     DELETE,
     RENAME,
+    SUBSEED_PROVISION,
 }
+
+enum class RecoverImportMode(val label: String) {
+    MNEMONIC("24-Word"),
+    SUBSEED("Sub-Seed"),
+    JSON("JSON"),
+}
+
+data class ProvisionedSubSeedItemUi(
+    val subseedIndex: Int,
+    val label: String = "",
+    val status: String = "ACTIVE",
+)
 
 data class WalletSummaryUi(
     val id: String,
@@ -50,6 +63,8 @@ data class WalletSummaryUi(
     val isActive: Boolean = false,
     val receiveKeyCount: Int = 1,
     val changeKeyCount: Int = 0,
+    val isSubSeed: Boolean = false,
+    val subseedIndex: Int? = null,
 )
 
 data class BalanceBreakdownUi(
@@ -183,7 +198,7 @@ data class ReceiveUiState(
     val networkLabel: String = "MAINNET",
 ) {
     val activeAddress: String
-        get() = if (preferBech32m && bech32mAddress.isNotBlank()) bech32mAddress else legacyAddress
+        get() = bech32mAddress.ifBlank { legacyAddress }
 }
 
 data class ByoeStatusUi(
@@ -205,8 +220,17 @@ data class WalletOnboardingUiState(
     val backupWords: List<String> = emptyList(),
     val backupPhraseUnavailableReason: String? = null,
     val recoverTabJson: Boolean = false,
+    val recoverMode: RecoverImportMode = RecoverImportMode.MNEMONIC,
     val recoverMnemonicInput: String = "",
+    val recoverSubSeedInput: String = "",
     val recoverJsonInput: String = "",
+    val subSeedSlotInput: String = "1",
+    val subSeedLabelInput: String = "",
+    val derivedSubSeedIndex: Long? = null,
+    val derivedSubSeedToken: String? = null,
+    val ecashSubSeedAllocationConfirmed: Boolean = true,
+    val ecashNextSubSeedIndex: Int = 1,
+    val ecashProvisionedSubSeeds: List<ProvisionedSubSeedItemUi> = emptyList(),
     val unlockTarget: WalletSummaryUi? = null,
     val deleteTarget: WalletSummaryUi? = null,
     val renameTarget: WalletSummaryUi? = null,
@@ -300,9 +324,19 @@ interface WalletActions {
     fun onBackupConfirmed() {}
     fun onOpenRecoveryPhraseBackup() {}
     fun onRecoverModeChanged(isJson: Boolean) {}
+    fun onRecoverImportModeChanged(mode: RecoverImportMode) {}
     fun onRecoverMnemonicChanged(value: String) {}
+    fun onRecoverSubSeedChanged(value: String) {}
     fun onRecoverJsonChanged(value: String) {}
     fun onRecoverWalletSubmit() {}
+    fun onOpenSubSeedProvision() {}
+    fun onSubSeedSlotInputChanged(value: String) {}
+    fun onSubSeedLabelInputChanged(value: String) {}
+    fun onDeriveSubSeedSubmit() {}
+    fun onConfirmEcashSubSeedIndex(minNextIndex: Int) {}
+    fun onProvisionNextEcashSubSeed() {}
+    fun onSetEcashSubSeedStatus(subseedIndex: Int, status: String) {}
+    fun onCopySubSeedToken(token: String) {}
     fun onUnlockWalletSubmit() {}
     fun onEncryptWalletSubmit() {}
     fun onDeleteWalletConfirmed() {}

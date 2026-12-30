@@ -487,6 +487,8 @@ data class WalletData(
     val masterSeedHex: String? = null,
     @SerialName("mnemonic_entropy_hex")
     val mnemonicEntropyHex: String? = null,
+    @SerialName("subseed_index")
+    val subseedIndex: Long? = null,
     @SerialName("next_index")
     val nextIndex: Long = 0L,
     @SerialName("next_receive_index")
@@ -509,12 +511,51 @@ data class WalletData(
     val multisigVaults: List<SavedMultisigVault> = emptyList(),
 ) {
     val isHd: Boolean get() = masterSeedHex != null
+    val isSubSeed: Boolean get() = subseedIndex != null
 
     fun decodeMasterSeed(): ByteArray? {
         val hex = masterSeedHex ?: return null
         val raw = HexCodec.decodeStrict(hex)
         require(raw.size == 64) { "master_seed_hex must decode to 64 bytes" }
         return raw
+    }
+
+    /**
+     * Deterministically derive a SIP-0003 `xslsubA...` child sub-seed envelope for slot
+     * [slotIndex] (`>= 1`) from this primary HD wallet's master seed.
+     *
+     * Strictly refuses nested derivation on sub-seed wallets (SIP-0003 §3.2 flat hierarchy).
+     */
+    fun deriveSubSeedToken(slotIndex: Long): String {
+        require(!isSubSeed) {
+            "Sub-seed wallets cannot derive nested sub-seeds; derive child slots only from the primary mnemonic wallet (SIP-0003)"
+        }
+        val masterSeed = decodeMasterSeed()
+            ?: throw IllegalStateException("Wallet has no HD master seed for SIP-0003 sub-seed derivation")
+        val derived = try {
+            com.scruple.wallet.core.crypto.SubSeed.deriveSubSeed(masterSeed, slotIndex)
+        } finally {
+            java.util.Arrays.fill(masterSeed, 0)
+        }
+        return try {
+            com.scruple.wallet.core.crypto.SubSeed.encodeSubSeedToken(slotIndex, derived)
+        } finally {
+            java.util.Arrays.fill(derived, 0)
+        }
+    }
+
+    /**
+     * Re-encode this wallet's own SIP-0003 `xslsubA...` sub-seed envelope when [isSubSeed] is true,
+     * or `null` for primary mnemonic / legacy wallets.
+     */
+    fun exportOwnSubSeedToken(): String? {
+        val idx = subseedIndex ?: return null
+        val seed = decodeMasterSeed() ?: return null
+        return try {
+            com.scruple.wallet.core.crypto.SubSeed.encodeSubSeedToken(idx, seed)
+        } finally {
+            java.util.Arrays.fill(seed, 0)
+        }
     }
 
     /**
@@ -578,6 +619,17 @@ data class WalletData(
     fun validateAndNormalize(): WalletData {
         val masterSeed = decodeMasterSeed()
         try {
+            subseedIndex?.let { idx ->
+                require(idx in 1L..U32_MAX) {
+                    "subseed_index must be in 1..$U32_MAX (0 is reserved)"
+                }
+                require(masterSeed != null) {
+                    "subseed_index requires master_seed_hex"
+                }
+                require(mnemonicEntropyHex.isNullOrBlank()) {
+                    "SIP-0003 sub-seed wallets must not persist mnemonic_entropy_hex"
+                }
+            }
             mnemonicEntropyHex?.trim()?.takeIf { it.isNotEmpty() }?.let { hex ->
                 val entropy = HexCodec.decodeStrict(hex)
                 val phrase = try {

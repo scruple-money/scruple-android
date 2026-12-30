@@ -22,7 +22,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Key
@@ -66,6 +68,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.scruple.wallet.core.crypto.SubSeed
+import com.scruple.wallet.ui.components.QrCodeCard
 import com.scruple.wallet.ui.components.ScrupleCard
 import com.scruple.wallet.ui.components.SectionHeader
 import com.scruple.wallet.ui.components.SegmentedTabs
@@ -187,6 +191,12 @@ fun WalletOnboardingContent(
                 actions = actions,
                 onDismiss = onDismiss,
             )
+            WalletSheetMode.SUBSEED_PROVISION -> SubSeedProvisionSection(
+                activeWallet = activeWallet,
+                onboarding = onboarding,
+                actions = actions,
+                onDismiss = onDismiss,
+            )
             else -> Unit
         }
     }
@@ -294,13 +304,24 @@ private fun WalletSwitcherSection(
                         modifier = Modifier.size(18.dp),
                     )
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = w.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = w.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (w.isSubSeed) {
+                                StatusPill(
+                                    text = "Sub #${w.subseedIndex ?: 1}",
+                                    tone = StatusTone.INFO,
+                                )
+                            }
+                        }
                         Text(
                             text = "${w.receiveKeyCount} recv · ${w.changeKeyCount} change" +
                                 if (w.isEncrypted) " · encrypted" else " · plaintext",
@@ -333,9 +354,17 @@ private fun WalletSwitcherSection(
             HorizontalDivider(color = semantic.hairline, modifier = Modifier.padding(horizontal = 14.dp))
             WalletActionRow(
                 icon = Icons.Outlined.Key,
-                label = "Back Up Recovery Phrase",
+                label = if (activeWallet.isSubSeed) "View Sub-Seed Notice" else "Back Up Recovery Phrase",
                 onClick = actions::onOpenRecoveryPhraseBackup,
             )
+            if (!activeWallet.isSubSeed) {
+                HorizontalDivider(color = semantic.hairline, modifier = Modifier.padding(horizontal = 14.dp))
+                WalletActionRow(
+                    icon = Icons.Outlined.Devices,
+                    label = "Provision Sub-Seed (SIP-0003)",
+                    onClick = actions::onOpenSubSeedProvision,
+                )
+            }
             HorizontalDivider(color = semantic.hairline, modifier = Modifier.padding(horizontal = 14.dp))
             WalletActionRow(
                 icon = Icons.Outlined.Refresh,
@@ -1056,10 +1085,15 @@ private fun RecoverWalletSection(
     onDismiss: () -> Unit,
 ) {
     val semantic = MaterialTheme.scrupleColors
+    val activeMode = if (onboarding.recoverTabJson && onboarding.recoverMode == RecoverImportMode.MNEMONIC) {
+        RecoverImportMode.JSON
+    } else {
+        onboarding.recoverMode
+    }
 
     SheetHeaderRow(
         title = "Recover / Import Wallet",
-        subtitle = "Restore from a 24-word BIP-39 phrase or desktop wallet.json",
+        subtitle = "Restore from a 24-word BIP-39 phrase, SIP-0003 sub-seed, or desktop wallet.json",
         onDismiss = onDismiss,
     )
 
@@ -1069,9 +1103,9 @@ private fun RecoverWalletSection(
     )
 
     SegmentedTabs(
-        options = listOf("24-Word Phrase", "Desktop wallet.json"),
-        selectedIndex = if (onboarding.recoverTabJson) 1 else 0,
-        onSelect = { idx -> actions.onRecoverModeChanged(idx == 1) },
+        options = RecoverImportMode.entries.map { it.label },
+        selectedIndex = activeMode.ordinal,
+        onSelect = { idx -> actions.onRecoverImportModeChanged(RecoverImportMode.entries[idx]) },
     )
 
     OutlinedTextField(
@@ -1079,53 +1113,106 @@ private fun RecoverWalletSection(
         onValueChange = actions::onOnboardingNameChanged,
         modifier = Modifier.fillMaxWidth(),
         label = { Text("Wallet name") },
-        placeholder = { Text("restored") },
+        placeholder = {
+            Text(
+                when (activeMode) {
+                    RecoverImportMode.SUBSEED -> "phone-subseed"
+                    else -> "restored"
+                },
+            )
+        },
         singleLine = true,
         shape = RoundedCornerShape(ScrupleRadius.md),
     )
 
-    if (!onboarding.recoverTabJson) {
-        val wordCount = onboarding.recoverMnemonicInput
-            .trim()
-            .split(Regex("\\s+"))
-            .count { it.isNotEmpty() }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "24-WORD BIP-39 PHRASE",
-                style = ScrupleTextStyles.sectionEyebrow,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            StatusPill(
-                text = "$wordCount / 24 words",
-                tone = if (wordCount == 24) StatusTone.POSITIVE else StatusTone.MUTED,
+    when (activeMode) {
+        RecoverImportMode.MNEMONIC -> {
+            val wordCount = onboarding.recoverMnemonicInput
+                .trim()
+                .split(Regex("\\s+"))
+                .count { it.isNotEmpty() }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "24-WORD BIP-39 PHRASE",
+                    style = ScrupleTextStyles.sectionEyebrow,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                StatusPill(
+                    text = "$wordCount / 24 words",
+                    tone = if (wordCount == 24) StatusTone.POSITIVE else StatusTone.MUTED,
+                )
+            }
+            OutlinedTextField(
+                value = onboarding.recoverMnemonicInput,
+                onValueChange = actions::onRecoverMnemonicChanged,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = ScrupleTextStyles.monoData,
+                placeholder = { Text("Enter 24 space-separated recovery words…") },
+                minLines = 3,
+                maxLines = 5,
+                shape = RoundedCornerShape(ScrupleRadius.md),
             )
         }
-        OutlinedTextField(
-            value = onboarding.recoverMnemonicInput,
-            onValueChange = actions::onRecoverMnemonicChanged,
-            modifier = Modifier.fillMaxWidth(),
-            textStyle = ScrupleTextStyles.monoData,
-            placeholder = { Text("Enter 24 space-separated recovery words…") },
-            minLines = 3,
-            maxLines = 5,
-            shape = RoundedCornerShape(ScrupleRadius.md),
-        )
-    } else {
-        OutlinedTextField(
-            value = onboarding.recoverJsonInput,
-            onValueChange = actions::onRecoverJsonChanged,
-            modifier = Modifier.fillMaxWidth(),
-            textStyle = ScrupleTextStyles.monoData,
-            label = { Text("Desktop wallet.json contents") },
-            placeholder = { Text("{\"version\": 1, \"encrypted\": ...}") },
-            minLines = 4,
-            maxLines = 6,
-            shape = RoundedCornerShape(ScrupleRadius.md),
-        )
+        RecoverImportMode.SUBSEED -> {
+            val trimmedSub = onboarding.recoverSubSeedInput.trim()
+            val decodedSub = runCatching { SubSeed.decodeSubSeedToken(trimmedSub) }.getOrNull()
+                ?.also { it.zeroize() }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "SIP-0003 SUB-SEED ENVELOPE",
+                    style = ScrupleTextStyles.sectionEyebrow,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                StatusPill(
+                    text = when {
+                        decodedSub != null -> "Valid slot #${decodedSub.subseedIndex}"
+                        trimmedSub.isEmpty() -> "xslsubA… (105 chars)"
+                        else -> "${trimmedSub.length} / ${SubSeed.TOKEN_ENCODED_LEN} chars"
+                    },
+                    tone = when {
+                        decodedSub != null -> StatusTone.POSITIVE
+                        trimmedSub.isEmpty() -> StatusTone.MUTED
+                        else -> StatusTone.WARNING
+                    },
+                )
+            }
+            OutlinedTextField(
+                value = onboarding.recoverSubSeedInput,
+                onValueChange = actions::onRecoverSubSeedChanged,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = ScrupleTextStyles.monoData,
+                placeholder = { Text("Paste 105-character xslsubA… sub-seed envelope") },
+                minLines = 2,
+                maxLines = 4,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+            )
+            Text(
+                text = "Creates an isolated SIP-0003 sub-wallet for both on-chain XSL and eCash without storing your 24-word master phrase on this device.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        RecoverImportMode.JSON -> {
+            OutlinedTextField(
+                value = onboarding.recoverJsonInput,
+                onValueChange = actions::onRecoverJsonChanged,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = ScrupleTextStyles.monoData,
+                label = { Text("Desktop wallet.json contents") },
+                placeholder = { Text("{\"version\": 1, \"encrypted\": ...}") },
+                minLines = 4,
+                maxLines = 6,
+                shape = RoundedCornerShape(ScrupleRadius.md),
+            )
+        }
     }
 
     Row(
@@ -1136,13 +1223,13 @@ private fun RecoverWalletSection(
             value = onboarding.passphrase,
             onValueChange = actions::onOnboardingPassphraseChanged,
             modifier = Modifier.weight(1f),
-            label = { Text(if (onboarding.recoverTabJson) "File passphrase" else "Passphrase") },
+            label = { Text(if (activeMode == RecoverImportMode.JSON) "File passphrase" else "Passphrase") },
             placeholder = { Text("Optional") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             shape = RoundedCornerShape(ScrupleRadius.md),
         )
-        if (!onboarding.recoverTabJson) {
+        if (activeMode != RecoverImportMode.JSON) {
             OutlinedTextField(
                 value = onboarding.confirmPassphrase,
                 onValueChange = actions::onOnboardingConfirmPassphraseChanged,
@@ -1159,18 +1246,222 @@ private fun RecoverWalletSection(
         Text(text = onboarding.errorMessage, style = MaterialTheme.typography.bodySmall, color = semantic.negative)
     }
 
+    val canSubmit = !onboarding.isWorking && when (activeMode) {
+        RecoverImportMode.MNEMONIC -> onboarding.recoverMnemonicInput.isNotBlank()
+        RecoverImportMode.SUBSEED -> onboarding.recoverSubSeedInput.isNotBlank()
+        RecoverImportMode.JSON -> onboarding.recoverJsonInput.isNotBlank()
+    }
     Button(
         onClick = actions::onRecoverWalletSubmit,
-        enabled = !onboarding.isWorking && (
-            if (onboarding.recoverTabJson) onboarding.recoverJsonInput.isNotBlank()
-            else onboarding.recoverMnemonicInput.isNotBlank()
-            ),
+        enabled = canSubmit,
         shape = CircleShape,
         modifier = Modifier
             .fillMaxWidth()
             .height(50.dp),
     ) {
-        Text(if (onboarding.isWorking) "Recovering & Rescanning…" else "Recover & Rescan UTXOs")
+        Text(
+            if (onboarding.isWorking) "Importing & Rescanning…"
+            else if (activeMode == RecoverImportMode.SUBSEED) "Import SIP-0003 Sub-Seed"
+            else "Recover & Rescan UTXOs",
+        )
+    }
+}
+
+@Composable
+private fun SubSeedProvisionSection(
+    activeWallet: WalletSummaryUi?,
+    onboarding: WalletOnboardingUiState,
+    actions: WalletActions,
+    onDismiss: () -> Unit,
+) {
+    val semantic = MaterialTheme.scrupleColors
+
+    SheetHeaderRow(
+        title = "SIP-0003 Sub-Seed",
+        subtitle = activeWallet?.name?.let { "One-way child wallet derived from '$it'" },
+        onDismiss = onDismiss,
+    )
+
+    ScrupleCard(
+        containerColor = semantic.warning.copy(alpha = ScrupleColors.BadgeTintAlpha),
+        borderColor = semantic.warning.copy(alpha = 0.35f),
+        contentPadding = PaddingValues(12.dp),
+    ) {
+        Text(
+            text = "A sub-seed (`xslsubA…`) gives full spending authority over its own isolated slot (both on-chain and eCash), while keeping your 24-word master phrase and other slots completely unreachable. Screen capture is blocked while open.",
+            style = MaterialTheme.typography.bodySmall,
+            color = semantic.warning,
+        )
+    }
+
+    if (!onboarding.ecashSubSeedAllocationConfirmed) {
+        ScrupleCard(
+            containerColor = semantic.info.copy(alpha = 0.10f),
+            borderColor = semantic.info.copy(alpha = 0.35f),
+            contentPadding = PaddingValues(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Confirm Starting Slot Index",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "This wallet was imported or predates SIP-0003 slot tracking. Confirm the next unused slot index (>= ${onboarding.ecashNextSubSeedIndex}) before sequential eCash provisioning.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        val minIdx = onboarding.subSeedSlotInput.toIntOrNull()?.coerceAtLeast(1)
+                            ?: onboarding.ecashNextSubSeedIndex.coerceAtLeast(1)
+                        actions.onConfirmEcashSubSeedIndex(minIdx)
+                    },
+                    enabled = !onboarding.isWorking,
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Confirm Next Slot (#${onboarding.subSeedSlotInput.toIntOrNull()?.coerceAtLeast(1) ?: onboarding.ecashNextSubSeedIndex})")
+                }
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+    ) {
+        OutlinedTextField(
+            value = onboarding.subSeedSlotInput,
+            onValueChange = actions::onSubSeedSlotInputChanged,
+            modifier = Modifier.weight(0.42f),
+            label = { Text("Slot #") },
+            placeholder = { Text("${onboarding.ecashNextSubSeedIndex}") },
+            singleLine = true,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+        )
+        OutlinedTextField(
+            value = onboarding.subSeedLabelInput,
+            onValueChange = actions::onSubSeedLabelInputChanged,
+            modifier = Modifier.weight(0.58f),
+            label = { Text("Device label") },
+            placeholder = { Text("e.g. Travel Phone") },
+            singleLine = true,
+            shape = RoundedCornerShape(ScrupleRadius.md),
+        )
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
+    ) {
+        Button(
+            onClick = actions::onDeriveSubSeedSubmit,
+            enabled = !onboarding.isWorking && (onboarding.subSeedSlotInput.toLongOrNull() ?: 0L) >= 1L,
+            shape = CircleShape,
+            modifier = Modifier
+                .weight(1f)
+                .height(48.dp),
+        ) {
+            Text("Derive Slot #${onboarding.subSeedSlotInput.ifBlank { "1" }}")
+        }
+        if (onboarding.ecashSubSeedAllocationConfirmed) {
+            OutlinedButton(
+                onClick = actions::onProvisionNextEcashSubSeed,
+                enabled = !onboarding.isWorking,
+                shape = CircleShape,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            ) {
+                Text("Next (#${onboarding.ecashNextSubSeedIndex})")
+            }
+        }
+    }
+
+    if (!onboarding.errorMessage.isNullOrBlank()) {
+        Text(text = onboarding.errorMessage, style = MaterialTheme.typography.bodySmall, color = semantic.negative)
+    }
+
+    val derivedTok = onboarding.derivedSubSeedToken
+    if (!derivedTok.isNullOrBlank()) {
+        QrCodeCard(
+            content = derivedTok,
+            qrSize = 200.dp,
+            caption = "Slot #${onboarding.derivedSubSeedIndex ?: 1} SIP-0003 sub-seed envelope (scan on target device)",
+        )
+        ScrupleCard(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            borderColor = semantic.hairline,
+            contentPadding = PaddingValues(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = derivedTok,
+                    style = ScrupleTextStyles.monoData,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                OutlinedButton(
+                    onClick = { actions.onCopySubSeedToken(derivedTok) },
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Copy Sub-Seed Envelope (Sensitive)")
+                }
+            }
+        }
+    }
+
+    if (onboarding.ecashProvisionedSubSeeds.isNotEmpty()) {
+        SectionHeader(title = "Provisioned Slots (${onboarding.ecashProvisionedSubSeeds.size})")
+        ScrupleCard(contentPadding = PaddingValues(0.dp)) {
+            onboarding.ecashProvisionedSubSeeds.forEachIndexed { idx, slot ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Slot #${slot.subseedIndex}" +
+                                slot.label.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        StatusPill(
+                            text = slot.status,
+                            tone = when (slot.status.uppercase()) {
+                                "ACTIVE" -> StatusTone.POSITIVE
+                                "RETIRED" -> StatusTone.WARNING
+                                else -> StatusTone.NEGATIVE
+                            },
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (slot.status.equals("ACTIVE", ignoreCase = true)) {
+                            TextButton(onClick = { actions.onSetEcashSubSeedStatus(slot.subseedIndex, "RETIRED") }) {
+                                Text("Retire")
+                            }
+                        }
+                        if (!slot.status.equals("COMPROMISED", ignoreCase = true)) {
+                            TextButton(
+                                onClick = { actions.onSetEcashSubSeedStatus(slot.subseedIndex, "COMPROMISED") },
+                                colors = ButtonDefaults.textButtonColors(contentColor = semantic.negative),
+                            ) {
+                                Text("Compromised")
+                            }
+                        }
+                    }
+                }
+                if (idx < onboarding.ecashProvisionedSubSeeds.lastIndex) {
+                    HorizontalDivider(color = semantic.hairline, modifier = Modifier.padding(horizontal = 14.dp))
+                }
+            }
+        }
     }
 }
 
