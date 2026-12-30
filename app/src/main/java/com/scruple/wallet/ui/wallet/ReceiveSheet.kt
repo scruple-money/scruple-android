@@ -52,7 +52,6 @@ import com.scruple.wallet.ui.components.MonoAddressRow
 import com.scruple.wallet.ui.components.QrCodeCard
 import com.scruple.wallet.ui.components.ScrupleCard
 import com.scruple.wallet.ui.components.SectionHeader
-import com.scruple.wallet.ui.components.SegmentedTabs
 import com.scruple.wallet.ui.components.StatusPill
 import com.scruple.wallet.ui.components.StatusTone
 import com.scruple.wallet.ui.components.formatGrainsToXsl
@@ -91,8 +90,8 @@ fun ReceiveSheet(
 }
 
 /**
- * Reusable body of the Receive flow (next unused even HD address, high-contrast QR,
- * Bech32m vs legacy toggle, label editor, and recent/change address selector).
+ * Reusable body of the Receive flow (next unused even HD Bech32m address, high-contrast QR,
+ * label editor, and recent/change address selector — standardized on Bech32m per scruple PR #69).
  */
 @Composable
 fun ReceiveSheetContent(
@@ -158,14 +157,7 @@ fun ReceiveSheetContent(
             }
         }
 
-        // Bech32m vs Legacy toggle
-        if (state.bech32mAddress.isNotBlank() && state.legacyAddress.isNotBlank()) {
-            SegmentedTabs(
-                options = listOf("Bech32m", "Legacy xsl1:"),
-                selectedIndex = if (state.preferBech32m) 0 else 1,
-                onSelect = { idx -> actions.onReceiveFormatToggled(idx == 0) },
-            )
-        }
+        // Standardized on network-scoped BIP-350 Bech32m display (scruple PR #69).
 
         // High-contrast QR card
         QrCodeCard(
@@ -186,7 +178,7 @@ fun ReceiveSheetContent(
         ) {
             MonoAddressRow(
                 address = state.activeAddress.ifBlank { "No address derived yet" },
-                badgeText = if (state.preferBech32m && state.bech32mAddress.isNotBlank()) "Bech32m" else "Legacy",
+                badgeText = "Bech32m",
                 badgeTone = StatusTone.PRIMARY,
                 truncateKeep = null,
                 showCopyButton = state.activeAddress.isNotBlank(),
@@ -300,11 +292,7 @@ fun ReceiveSheetContent(
             } else {
                 ScrupleCard(contentPadding = PaddingValues(0.dp)) {
                     visible.take(6).forEachIndexed { i, item ->
-                        val displayAddr = if (state.preferBech32m && item.bech32mAddress.isNotBlank()) {
-                            item.bech32mAddress
-                        } else {
-                            item.legacyAddress
-                        }
+                        val displayAddr = item.bech32mAddress.ifBlank { item.legacyAddress }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

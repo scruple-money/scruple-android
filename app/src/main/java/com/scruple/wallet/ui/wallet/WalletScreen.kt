@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NorthEast
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SouthWest
@@ -234,10 +235,12 @@ fun WalletScreen(
                             wallet = resolvedLockedTarget,
                             hasMultipleWallets = state.wallets.size > 1,
                             onboarding = state.onboardingState,
+                            preparedReceiveAvailableCount = state.ecashState.preparedAvailableCount,
                             onPassphraseChanged = actions::onOnboardingPassphraseChanged,
                             onUnlockSubmit = actions::onUnlockWalletSubmit,
                             onOpenUnencrypted = { actions.onSelectWallet(resolvedLockedTarget) },
                             onOpenSwitcher = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
+                            onClaimPreparedBearer = ecashActions::onReceivePreparedWhileLockedSubmit,
                         )
                     }
                 } else {
@@ -298,13 +301,29 @@ fun WalletScreen(
                             onAction = actions::onNavigateToCoinsActivity,
                             modifier = Modifier.weight(1f),
                         )
+                        TextButton(
+                            onClick = actions::onRescanWallet,
+                            enabled = !state.isHistoryScanning,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = "Rescan HD wallet",
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = if (state.isHistoryScanning) "Rescanning…" else "Rescan",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
                     }
                 }
 
                 if (state.isHistoryScanning) {
                     item(key = "history_scanning_pill") {
                         StatusPill(
-                            text = "Syncing chain history…",
+                            text = "Rescanning HD addresses & chain history…",
                             tone = StatusTone.WARNING,
                             leadingDot = true,
                         )
@@ -375,6 +394,7 @@ fun WalletScreen(
         WalletSheetMode.ENCRYPT,
         WalletSheetMode.DELETE,
         WalletSheetMode.RENAME,
+        WalletSheetMode.SUBSEED_PROVISION,
         -> {
             WalletOnboardingSheet(
                 mode = state.activeSheet,
@@ -521,13 +541,17 @@ private fun WalletLockedUnlockCard(
     wallet: WalletSummaryUi,
     hasMultipleWallets: Boolean,
     onboarding: WalletOnboardingUiState,
+    preparedReceiveAvailableCount: Int = 0,
     onPassphraseChanged: (String) -> Unit,
     onUnlockSubmit: () -> Unit,
     onOpenUnencrypted: () -> Unit,
     onOpenSwitcher: () -> Unit,
+    onClaimPreparedBearer: (String) -> Unit = {},
 ) {
     val semantic = MaterialTheme.scrupleColors
     var revealPassphrase by remember(wallet.id) { mutableStateOf(false) }
+    var showSeedlessReceive by remember(wallet.id) { mutableStateOf(false) }
+    var seedlessTokenInput by remember(wallet.id) { mutableStateOf("") }
 
     ScrupleCard(
         contentPadding = PaddingValues(ScrupleSpacing.lg),
@@ -643,6 +667,55 @@ private fun WalletLockedUnlockCard(
                         text = "Open Wallet",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     )
+                }
+            }
+
+            if (preparedReceiveAvailableCount > 0) {
+                HorizontalDivider(color = semantic.hairline)
+                if (!showSeedlessReceive) {
+                    OutlinedButton(
+                        onClick = { showSeedlessReceive = true },
+                        shape = CircleShape,
+                        border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Receive Bearer eCash While Locked ($preparedReceiveAvailableCount ready)")
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                    ) {
+                        Text(
+                            text = "Seedless Bearer Receive ($preparedReceiveAvailableCount secrets ready)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = seedlessTokenInput,
+                            onValueChange = { seedlessTokenInput = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Paste scashA… bearer payment code") },
+                            textStyle = ScrupleTextStyles.monoData,
+                            minLines = 2,
+                            maxLines = 3,
+                            shape = RoundedCornerShape(ScrupleRadius.md),
+                        )
+                        Button(
+                            onClick = {
+                                val raw = seedlessTokenInput.trim()
+                                if (raw.isNotEmpty()) {
+                                    onClaimPreparedBearer(raw)
+                                    seedlessTokenInput = ""
+                                }
+                            },
+                            enabled = seedlessTokenInput.trim().startsWith("scashA"),
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Swap & Claim Without Unlocking")
+                        }
+                    }
                 }
             }
 

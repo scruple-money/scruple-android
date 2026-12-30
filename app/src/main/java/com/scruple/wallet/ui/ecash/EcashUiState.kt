@@ -2,6 +2,7 @@ package com.scruple.wallet.ui.ecash
 
 import com.scruple.wallet.ecash.EcashConstants
 import com.scruple.wallet.ecash.EcashMeltSpeed
+import com.scruple.wallet.ecash.EcashSendLockMode
 import com.scruple.wallet.ecash.EcashTokenPreviewDto
 import com.scruple.wallet.ui.coins.EcashActivityItemUi
 import com.scruple.wallet.ui.components.StatusTone
@@ -58,7 +59,16 @@ data class EcashFederationItemUi(
     val unspentNoteCount: Int,
     val softBalanceCapGrains: Long,
     val isSelected: Boolean,
+    val supportedLockTags: List<Int> = listOf(1, 2),
+    val htlcPreimageDisclosure: Boolean = false,
 ) {
+    val supportsHtlcSha256: Boolean get() = 3 in supportedLockTags
+    val lockCapabilitiesSummary: String
+        get() = buildList {
+            if (1 in supportedLockTags) add("P2PK")
+            if (2 in supportedLockTags) add("BLAKE3 HTLC")
+            if (3 in supportedLockTags) add("SHA-256 HTLC")
+        }.joinToString(" · ").ifEmpty { "Bearer only" }
     val quorumLabel: String
         get() = if (custodyMode.equals("single_node_dev", ignoreCase = true)) {
             "Test mint"
@@ -190,11 +200,25 @@ data class EcashSentTokenItemUi(
     val createdLabel: String = "Earlier",
     val state: String = "UNCLAIMED",
     val hasLockDescriptor: Boolean = false,
+    val lockType: String? = null,
+    val lockTag: Int? = null,
+    val htlcDigestHex: String? = null,
+    val locktime: Long? = null,
 ) {
     val isUnclaimed: Boolean get() = state.equals("UNCLAIMED", ignoreCase = true)
     val isClaimed: Boolean get() = state.equals("CLAIMED", ignoreCase = true)
     val isReclaimed: Boolean get() = state.equals("RECLAIMED", ignoreCase = true)
     val isTerminal: Boolean get() = isClaimed || isReclaimed
+    val isHtlc: Boolean get() = lockType.equals("htlc", ignoreCase = true) || lockType.equals("htlc_sha256", ignoreCase = true)
+    val isP2pk: Boolean get() = lockType.equals("p2pk", ignoreCase = true)
+    val lockDisplayLabel: String?
+        get() = when (lockType?.lowercase()) {
+            "p2pk" -> "P2PK Lock (0x01)"
+            "htlc" -> "BLAKE3 HTLC (0x02)"
+            "htlc_sha256" -> "SHA-256 HTLC (0x03 · Lightning)"
+            null -> if (hasLockDescriptor) "Locked token" else null
+            else -> "Locked ($lockType)"
+        }
 
     val displayStatus: String
         get() = when (state.uppercase()) {
@@ -218,6 +242,8 @@ data class EcashSentTokenDetailUiState(
     val isWorking: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    val preimageStatus: String? = null,
+    val disclosedPreimageHex: String? = null,
 )
 
 data class EcashBackupMnemonicUiState(
@@ -239,6 +265,10 @@ data class EcashSendFormUiState(
     val selectedFedId: String? = null,
     val amountInput: String = "",
     val memoInput: String = "",
+    val lockMode: EcashSendLockMode = EcashSendLockMode.BEARER,
+    val receiverPkInput: String = "",
+    val htlcDigestInput: String = "",
+    val locktimeSecsInput: String = "3600",
     val generatedSentId: String? = null,
     val generatedToken: String? = null,
     val generatedAmountGrains: Long = 0L,
@@ -251,6 +281,7 @@ data class EcashSendFormUiState(
 
 data class EcashReceiveFormUiState(
     val tokenInput: String = "",
+    val htlcPreimageInput: String = "",
     val preview: EcashTokenPreviewDto? = null,
     val previewError: String? = null,
     val isSwapping: Boolean = false,
@@ -292,7 +323,12 @@ data class EcashUiState(
     val busyMessage: String? = null,
     val networkLabel: String = "MAINNET",
     val usesSharedWalletSeed: Boolean = true,
+    val isSubSeed: Boolean = false,
+    val subseedIndex: Int? = null,
     val sqisignPubkeyHex: String = "",
+    val preparedAvailableCount: Int = 0,
+    val preparedPendingReceiptCount: Int = 0,
+    val preparedPendingTotalGrains: Long = 0L,
     val totalUnspentGrains: Long = 0L,
     val totalPendingSendGrains: Long = 0L,
     val totalPendingMeltGrains: Long = 0L,
@@ -352,6 +388,10 @@ interface EcashActions {
     fun onSendFedSelected(fedId: String) {}
     fun onSendAmountChanged(value: String) {}
     fun onSendMemoChanged(value: String) {}
+    fun onSendLockModeChanged(mode: EcashSendLockMode) {}
+    fun onSendReceiverPkChanged(value: String) {}
+    fun onSendHtlcDigestChanged(value: String) {}
+    fun onSendLocktimeSecsChanged(value: String) {}
     fun onSendSubmit() {}
     fun onSendCopyToken(token: String) {}
     fun onSendShareToken(token: String) {}
@@ -359,8 +399,12 @@ interface EcashActions {
 
     // Receive eCash sheet
     fun onReceiveTokenChanged(value: String) {}
+    fun onReceiveHtlcPreimageChanged(value: String) {}
     fun onReceiveScanQr() {}
     fun onReceiveClaimSubmit() {}
+    fun onReceiveHtlcClaimSubmit() {}
+    fun onReceiveHtlcRefundSubmit() {}
+    fun onReceivePreparedWhileLockedSubmit(rawToken: String) {}
 
     // Mint (L1 -> eCash) sheet & list
     fun onMintFedSelected(fedId: String) {}
@@ -397,10 +441,16 @@ interface EcashActions {
     // Sent token outbox, pending recovery & separate eCash backup
     fun onOpenSentTokenDetail(sentId: String) {}
     fun onCheckSentTokenStatus(fedId: String) {}
+    fun onCheckSentHtlcPreimage(sentId: String) {}
+    fun onCopyDisclosedPreimage(preimageHex: String) {}
+    fun onRefundSentLockedToken(token: String) {}
     fun onReclaimSentToken(sentId: String) {}
     fun onDismissSentTokenRecord(sentId: String) {}
     fun onRecoverPending() {}
     fun onOpenBackupMnemonic() {}
+    fun onPrepareReceiveSecrets(fedId: String) {}
+    fun onAbsorbPreparedReceipts() {}
+    fun onCopyOwnSqisignPubkey(pubkeyHex: String) {}
 
     object NoOp : EcashActions
 }
