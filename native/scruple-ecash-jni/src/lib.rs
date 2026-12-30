@@ -8,12 +8,15 @@ use jni::JNIEnv;
 use serde::Serialize;
 
 use scruple_cash_core::{
-    CustodyMode, FederationStatus, Hash32, MeltQuote, MeltSpeed, MeltState, MintQuote,
-    MintQuoteState, Network, TokenV1, BEARER_LOCK_HASH,
+    CustodyMode, FederationStatus, Hash32, LockDescriptor, MeltQuote, MeltSpeed, MeltState,
+    MintQuote, MintQuoteState, Network, P2pkLock, TokenV1, BEARER_LOCK_HASH, LOCK_TAG_HTLC,
+    LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, PK_LEN,
 };
 use scruple_cash_wallet::{
-    FederationBalance, MeltSubmission, RecoverySummary, RestoreSummary, SendResult,
-    SentTokenState, Wallet, WalletError, WalletNoteState, WalletStore,
+    FederationBalance, HtlcPreimageStatus, MeltSubmission, PreparedReceiveStore,
+    ProvisionedSubSeedRecord, RecoverySummary, RestoreSummary, SendResult, SentTokenState,
+    SubSeedSlotStatus, UnlockRequiredReason, Wallet, WalletError, WalletNoteState, WalletStore,
+    MAX_PREPARED_RECEIVE_SECRETS,
 };
 
 fn format_wallet_error(err: &WalletError) -> String {
@@ -31,6 +34,17 @@ fn format_wallet_error(err: &WalletError) -> String {
         {
             "This wallet's recovery phrase does not own this deposit quote, so it cannot be claimed here.".to_string()
         }
+        WalletError::UnlockRequired { reason, detail } => match reason {
+            UnlockRequiredReason::LockedToken => format!(
+                "UNLOCK_REQUIRED:LOCKED_TOKEN: Unlock your wallet to claim a P2PK or HTLC locked payment ({detail})."
+            ),
+            UnlockRequiredReason::TreeRotated => format!(
+                "UNLOCK_REQUIRED:TREE_ROTATED: The mint rotated its note tree; unlock your wallet to refresh prepared receive secrets ({detail})."
+            ),
+            UnlockRequiredReason::PoolExhausted => format!(
+                "UNLOCK_REQUIRED:POOL_EXHAUSTED: No prepared receive secrets remain for this mint; unlock your wallet to claim and replenish ({detail})."
+            ),
+        },
         _ => err.to_string(),
     }
 }
@@ -75,7 +89,104 @@ fn parse_hash32(hex_str: &str) -> Result<Hash32, String> {
     let bytes = hex::decode(trimmed).map_err(|e| format!("invalid hex '{trimmed}': {e}"))?;
     bytes
         .try_into()
-        .map_err(|_| format!("expected 32-byte (64-hex) federation id, got '{}'", trimmed))
+        .map_err(|_| format!("expected 32-byte (64-hex) value, got '{}'", trimmed))
+}
+
+fn parse_pk83(hex_str: &str) -> Result<[u8; PK_LEN], String> {
+    let trimmed = hex_str.trim();
+    let bytes = hex::decode(trimmed).map_err(|e| format!("invalid SQIsign pubkey hex: {e}"))?;
+    bytes.try_into().map_err(|_| {
+        format!(
+            "expected {PK_LEN}-byte ({} hex char) SQIsign public key",
+            PK_LEN * 2
+        )
+    })
+}
+
+fn subseed_status_str(status: SubSeedSlotStatus) -> &'static str {
+    match status {
+        SubSeedSlotStatus::Active => "ACTIVE",
+        SubSeedSlotStatus::Retired => "RETIRED",
+        SubSeedSlotStatus::Compromised => "COMPROMISED",
+    }
+}
+
+fn parse_subseed_status(raw: &str) -> Result<SubSeedSlotStatus, String> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "ACTIVE" => Ok(SubSeedSlotStatus::Active),
+        "RETIRED" => Ok(SubSeedSlotStatus::Retired),
+        "COMPROMISED" => Ok(SubSeedSlotStatus::Compromised),
+        other => Err(format!(
+            "unsupported sub-seed status '{other}' (expected ACTIVE, RETIRED, or COMPROMISED)"
+        )),
+    }
+}
+
+struct DecodedLockMeta {
+    lock_type: Option<String>,
+    lock_tag: Option<u8>,
+    htlc_digest_hex: Option<String>,
+    receiver_pk_hex: Option<String>,
+    refund_pk_hex: Option<String>,
+    locktime: Option<u64>,
+}
+
+fn extract_lock_meta(lock_bytes: Option<&[u8]>) -> DecodedLockMeta {
+    let Some(bytes) = lock_bytes else {
+        return DecodedLockMeta {
+            lock_type: None,
+            lock_tag: None,
+            htlc_digest_hex: None,
+            receiver_pk_hex: None,
+            refund_pk_hex: None,
+            locktime: None,
+        };
+    };
+    match LockDescriptor::from_bytes(bytes) {
+        Ok(LockDescriptor::P2pk(p)) => DecodedLockMeta {
+            lock_type: Some("p2pk".to_string()),
+            lock_tag: Some(LOCK_TAG_P2PK),
+            htlc_digest_hex: None,
+            receiver_pk_hex: Some(hex::encode(p.receiver_pk)),
+            refund_pk_hex: Some(hex::encode(p.refund_pk)),
+            locktime: Some(p.locktime),
+        },
+        Ok(LockDescriptor::Htlc(h)) => DecodedLockMeta {
+            lock_type: Some("htlc".to_string()),
+            lock_tag: Some(LOCK_TAG_HTLC),
+            htlc_digest_hex: Some(hex::encode(h.htlc_digest)),
+            receiver_pk_hex: Some(hex::encode(h.receiver_pk)),
+            refund_pk_hex: Some(hex::encode(h.refund_pk)),
+            locktime: Some(h.locktime),
+        },
+        Ok(LockDescriptor::HtlcSha256(h)) => DecodedLockMeta {
+            lock_type: Some("htlc_sha256".to_string()),
+            lock_tag: Some(LOCK_TAG_HTLC_SHA256),
+            htlc_digest_hex: Some(hex::encode(h.htlc_digest)),
+            receiver_pk_hex: Some(hex::encode(h.receiver_pk)),
+            refund_pk_hex: Some(hex::encode(h.refund_pk)),
+            locktime: Some(h.locktime),
+        },
+        Err(_) => DecodedLockMeta {
+            lock_type: Some("unknown".to_string()),
+            lock_tag: bytes.first().copied(),
+            htlc_digest_hex: None,
+            receiver_pk_hex: None,
+            refund_pk_hex: None,
+            locktime: None,
+        },
+    }
+}
+
+fn extract_token_lock_meta(token_str: &str) -> DecodedLockMeta {
+    let Ok(parsed) = TokenV1::decode_string(token_str.trim()) else {
+        return extract_lock_meta(None);
+    };
+    let lock_bytes = parsed
+        .notes
+        .iter()
+        .find_map(|n| n.lock_desc.as_deref());
+    extract_lock_meta(lock_bytes)
 }
 
 fn custody_mode_str(mode: CustodyMode) -> &'static str {
@@ -166,6 +277,8 @@ struct FederationSnapshotDto {
     unclaimed_sent_grains: u64,
     unspent_note_count: usize,
     soft_balance_cap_grains: u64,
+    supported_lock_tags: Vec<u8>,
+    htlc_preimage_disclosure: bool,
 }
 
 #[derive(Serialize)]
@@ -232,6 +345,18 @@ struct SentTokenDto {
     created_unix: u64,
     state: String,
     has_lock_descriptor: bool,
+    lock_type: Option<String>,
+    lock_tag: Option<u8>,
+    htlc_digest_hex: Option<String>,
+    locktime: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ProvisionedSubSeedDto {
+    subseed_index: u32,
+    label: String,
+    created_unix: u64,
+    status: String,
 }
 
 #[derive(Serialize)]
@@ -246,6 +371,11 @@ struct EcashSnapshotDto {
     total_pending_withdrawal_grains: u64,
     total_unclaimed_sent_grains: u64,
     pending_receive_count: usize,
+    is_sub_seed: bool,
+    subseed_index: Option<u32>,
+    subseed_allocation_confirmed: bool,
+    next_subseed_index: u32,
+    provisioned_subseeds: Vec<ProvisionedSubSeedDto>,
     federations: Vec<FederationSnapshotDto>,
     notes: Vec<NoteSummaryDto>,
     pending_mint_quotes: Vec<MintQuoteDto>,
@@ -392,6 +522,53 @@ struct TokenPreviewDto {
     note_count: usize,
     total_amount_grains: u64,
     has_lock_descriptor: bool,
+    lock_type: Option<String>,
+    lock_tag: Option<u8>,
+    htlc_digest_hex: Option<String>,
+    receiver_pk_hex: Option<String>,
+    refund_pk_hex: Option<String>,
+    locktime: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ProvisionSubSeedResultDto {
+    subseed_index: u32,
+    token: String,
+    snapshot: EcashSnapshotDto,
+}
+
+#[derive(Serialize)]
+struct HtlcPreimageStatusDto {
+    status: String,
+    preimage_hex: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PreparedReceiveStatusDto {
+    network: String,
+    available_secret_count: usize,
+    pending_receipt_count: usize,
+    pending_wal_count: usize,
+    pending_receipts_total_grains: u64,
+}
+
+#[derive(Serialize)]
+struct PreparedReceiveResultDto {
+    receipt_id: String,
+    fed_id: String,
+    amount_grains: u64,
+    tree_id: u32,
+    leaf_index: u32,
+    remaining_available_count: usize,
+    pending_receipt_count: usize,
+}
+
+#[derive(Serialize)]
+struct AbsorbPreparedResultDto {
+    imported_count: usize,
+    total_imported_grains: u64,
+    acknowledged_count: usize,
+    snapshot: EcashSnapshotDto,
 }
 
 fn mint_quote_to_dto(fed_id_hex: String, q: &MintQuote) -> MintQuoteDto {
@@ -521,6 +698,8 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
             unclaimed_sent_grains,
             unspent_note_count,
             soft_balance_cap_grains: rec.soft_balance_cap_grains,
+            supported_lock_tags: info.effective_supported_lock_tags(),
+            htlc_preimage_disclosure: info.htlc_preimage_disclosure,
         });
     }
 
@@ -610,18 +789,40 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
     let sent_tokens: Vec<SentTokenDto> = wallet
         .sent_tokens(None)
         .into_iter()
-        .map(|rec| SentTokenDto {
-            id: rec.id,
-            fed_id: hex::encode(rec.fed_id),
-            tree_id: rec.tree_id,
-            leaf_index: rec.leaf_index,
-            amount_grains: rec.amount_grains,
-            fee_grains: rec.fee_grains,
-            memo: rec.memo,
-            token: rec.token,
+        .map(|rec| {
+            let lock_meta = if rec.has_lock_descriptor {
+                extract_token_lock_meta(&rec.token)
+            } else {
+                extract_lock_meta(None)
+            };
+            SentTokenDto {
+                id: rec.id,
+                fed_id: hex::encode(rec.fed_id),
+                tree_id: rec.tree_id,
+                leaf_index: rec.leaf_index,
+                amount_grains: rec.amount_grains,
+                fee_grains: rec.fee_grains,
+                memo: rec.memo,
+                token: rec.token,
+                created_unix: rec.created_unix,
+                state: sent_token_state_str(rec.state).to_string(),
+                has_lock_descriptor: rec.has_lock_descriptor,
+                lock_type: lock_meta.lock_type,
+                lock_tag: lock_meta.lock_tag,
+                htlc_digest_hex: lock_meta.htlc_digest_hex,
+                locktime: lock_meta.locktime,
+            }
+        })
+        .collect();
+
+    let provisioned_subseeds: Vec<ProvisionedSubSeedDto> = wallet
+        .provisioned_subseeds()
+        .into_iter()
+        .map(|rec: ProvisionedSubSeedRecord| ProvisionedSubSeedDto {
+            subseed_index: rec.subseed_index,
+            label: rec.label,
             created_unix: rec.created_unix,
-            state: sent_token_state_str(rec.state).to_string(),
-            has_lock_descriptor: rec.has_lock_descriptor,
+            status: subseed_status_str(rec.status).to_string(),
         })
         .collect();
 
@@ -636,6 +837,11 @@ fn build_snapshot(wallet: &Wallet) -> EcashSnapshotDto {
         total_pending_withdrawal_grains: total_pending_withdrawal,
         total_unclaimed_sent_grains: total_unclaimed_sent,
         pending_receive_count: data.pending_receives.len(),
+        is_sub_seed: wallet.is_sub_seed(),
+        subseed_index: wallet.subseed_index(),
+        subseed_allocation_confirmed: wallet.is_subseed_allocation_confirmed(),
+        next_subseed_index: wallet.next_subseed_index(),
+        provisioned_subseeds,
         federations,
         notes,
         pending_mint_quotes,
@@ -1464,6 +1670,9 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeDecodeTok
             .try_fold(0u64, |acc, n| acc.checked_add(n.amount))
             .ok_or_else(|| "token note amounts overflow u64".to_string())?;
         let has_lock_descriptor = parsed.notes.iter().any(|n| n.lock_desc.is_some());
+        let lock_meta = extract_lock_meta(
+            parsed.notes.iter().find_map(|n| n.lock_desc.as_deref()),
+        );
         Ok(TokenPreviewDto {
             version: parsed.version,
             suite_id: parsed.suite_id,
@@ -1473,6 +1682,12 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeDecodeTok
             note_count: parsed.notes.len(),
             total_amount_grains,
             has_lock_descriptor,
+            lock_type: lock_meta.lock_type,
+            lock_tag: lock_meta.lock_tag,
+            htlc_digest_hex: lock_meta.htlc_digest_hex,
+            receiver_pk_hex: lock_meta.receiver_pk_hex,
+            refund_pk_hex: lock_meta.refund_pk_hex,
+            locktime: lock_meta.locktime,
         })
     }));
 
@@ -1606,7 +1821,13 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeExportMne
     _class: JClass,
 ) -> jstring {
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<String, String> {
-        with_active_wallet(|w| Ok(w.mnemonic().to_string()))
+        with_active_wallet(|w| {
+            w.mnemonic_opt()
+                .map(|m| m.to_string())
+                .ok_or_else(|| {
+                    "Sub-seed wallets do not store a 24-word recovery phrase".to_string()
+                })
+        })
     }));
 
     match result {
@@ -1623,6 +1844,726 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeExportMne
         }
         Err(_) => {
             throw_runtime_exception(&mut env, "native panic in nativeExportMnemonic");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn htlc_preimage_status_to_dto(status: HtlcPreimageStatus) -> HtlcPreimageStatusDto {
+    match status {
+        HtlcPreimageStatus::Unspent => HtlcPreimageStatusDto {
+            status: "UNSPENT".to_string(),
+            preimage_hex: None,
+        },
+        HtlcPreimageStatus::Pending => HtlcPreimageStatusDto {
+            status: "PENDING".to_string(),
+            preimage_hex: None,
+        },
+        HtlcPreimageStatus::Claimed { preimage } => HtlcPreimageStatusDto {
+            status: "CLAIMED".to_string(),
+            preimage_hex: Some(hex::encode(preimage)),
+        },
+        HtlcPreimageStatus::SpentWithoutPreimage => HtlcPreimageStatusDto {
+            status: "SPENT_WITHOUT_PREIMAGE".to_string(),
+            preimage_hex: None,
+        },
+        HtlcPreimageStatus::Pruned => HtlcPreimageStatusDto {
+            status: "PRUNED".to_string(),
+            preimage_hex: None,
+        },
+    }
+}
+
+fn build_prepared_status(
+    store: &PreparedReceiveStore,
+    fed_id_opt: Option<Hash32>,
+) -> PreparedReceiveStatusDto {
+    let available = fed_id_opt
+        .map(|fid| store.available_secret_count(&fid, None))
+        .unwrap_or(0);
+    let pending = store.pending_receipts();
+    let total_grains = pending
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.note.amount));
+    PreparedReceiveStatusDto {
+        network: store.network().to_string(),
+        available_secret_count: available,
+        pending_receipt_count: pending.len(),
+        pending_wal_count: store.pending_receive_keys().len(),
+        pending_receipts_total_grains: total_grains,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeOpenOrInitSubSeed(
+    mut env: JNIEnv,
+    _class: JClass,
+    wallet_dir: JString,
+    network: JString,
+    sub_seed_token: JString,
+    passphrase: JString,
+    default_soft_cap_grains: jlong,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<EcashSnapshotDto, String> {
+        let dir_str = get_req_string(&mut env, wallet_dir, "walletDir")?;
+        let net_str = get_req_string(&mut env, network, "network")?;
+        let token_str = get_req_string(&mut env, sub_seed_token, "subSeedToken")?;
+        let pass_opt = get_opt_string(&mut env, passphrase)?;
+        let cap_opt = if default_soft_cap_grains > 0 {
+            Some(default_soft_cap_grains as u64)
+        } else {
+            None
+        };
+
+        let net = parse_network(&net_str)?;
+        let dir = PathBuf::from(&dir_str);
+
+        let mut guard = ACTIVE_ECASH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(existing) = guard.as_ref() {
+            if existing.wallet_dir == dir && existing.network == net {
+                return Ok(build_snapshot(&existing.wallet));
+            }
+        }
+
+        let store = WalletStore::new(&dir, pass_opt.clone());
+        let wallet = if store.exists() {
+            Wallet::open(&dir, net, pass_opt).map_err(|e| format_wallet_error(&e))?
+        } else {
+            Wallet::from_sub_seed(&dir, net, token_str.trim(), pass_opt, cap_opt)
+                .map_err(|e| format_wallet_error(&e))?
+        };
+
+        let snap = build_snapshot(&wallet);
+        *guard = Some(ActiveEcashSession {
+            wallet_dir: dir,
+            network: net,
+            wallet,
+        });
+        Ok(snap)
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeOpenOrInitSubSeed"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeOpenOrInitSubSeed");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeConfirmNextSubSeedIndex(
+    mut env: JNIEnv,
+    _class: JClass,
+    min_next_index: jint,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<EcashSnapshotDto, String> {
+        if min_next_index <= 0 {
+            return Err("sub-seed slot index must be >= 1".to_string());
+        }
+        with_active_wallet(|w| {
+            w.confirm_next_subseed_index(min_next_index as u32)
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(build_snapshot(w))
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeConfirmNextSubSeedIndex"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeConfirmNextSubSeedIndex");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeProvisionNextSubSeed(
+    mut env: JNIEnv,
+    _class: JClass,
+    label: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<ProvisionSubSeedResultDto, String> {
+        let label_opt = get_opt_string(&mut env, label)?;
+        with_active_wallet(|w| {
+            let (idx, token) = w
+                .provision_next_sub_seed(label_opt)
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(ProvisionSubSeedResultDto {
+                subseed_index: idx,
+                token: token.to_string(),
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeProvisionNextSubSeed"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeProvisionNextSubSeed");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeDeriveSubSeedToken(
+    mut env: JNIEnv,
+    _class: JClass,
+    subseed_index: jint,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<ProvisionSubSeedResultDto, String> {
+        if subseed_index <= 0 {
+            return Err("sub-seed slot index must be >= 1".to_string());
+        }
+        let idx = subseed_index as u32;
+        with_active_wallet(|w| {
+            let token = w
+                .derive_sub_seed_token(idx)
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(ProvisionSubSeedResultDto {
+                subseed_index: idx,
+                token: token.to_string(),
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeDeriveSubSeedToken"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeDeriveSubSeedToken");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeSetSubSeedStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    subseed_index: jint,
+    status: JString,
+    label: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<EcashSnapshotDto, String> {
+        if subseed_index <= 0 {
+            return Err("sub-seed slot index must be >= 1".to_string());
+        }
+        let status_str = get_req_string(&mut env, status, "status")?;
+        let parsed_status = parse_subseed_status(&status_str)?;
+        let label_opt = get_opt_string(&mut env, label)?;
+        with_active_wallet(|w| {
+            w.set_sub_seed_status(subseed_index as u32, parsed_status, label_opt)
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(build_snapshot(w))
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeSetSubSeedStatus"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeSetSubSeedStatus");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeSendP2pk(
+    mut env: JNIEnv,
+    _class: JClass,
+    fed_id_hex: JString,
+    amount_grains: jlong,
+    receiver_pk_hex: JString,
+    locktime_offset_secs: jlong,
+    memo: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<SendResultDto, String> {
+        let fed_str = get_req_string(&mut env, fed_id_hex, "fedIdHex")?;
+        let receiver_str = get_req_string(&mut env, receiver_pk_hex, "receiverPkHex")?;
+        let memo_str = get_opt_string(&mut env, memo)?.unwrap_or_default();
+        if amount_grains <= 0 {
+            return Err("send amount must be positive".to_string());
+        }
+        if locktime_offset_secs < 0 {
+            return Err("locktime offset must be non-negative".to_string());
+        }
+        let fed_id = parse_hash32(&fed_str)?;
+        let receiver_pk = parse_pk83(&receiver_str)?;
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let locktime = if locktime_offset_secs == 0 {
+                0u64
+            } else {
+                let info = rt
+                    .block_on(w.sync_federation(&fed_id))
+                    .map_err(|e| format_wallet_error(&e))?;
+                info.epoch_timestamp
+                    .checked_add(locktime_offset_secs as u64)
+                    .ok_or_else(|| "locktime timestamp overflow".to_string())?
+            };
+            let p2pk = P2pkLock {
+                receiver_pk,
+                locktime,
+                refund_pk: w.sqisign_pubkey(),
+            };
+            let send_res: SendResult = rt
+                .block_on(w.send_with_lock(
+                    &fed_id,
+                    amount_grains as u64,
+                    &memo_str,
+                    Some(LockDescriptor::P2pk(p2pk)),
+                ))
+                .map_err(|e| format_wallet_error(&e))?;
+            let sent_id = if send_res.sent_id.is_empty() {
+                send_res.swap.request_id.clone()
+            } else {
+                send_res.sent_id
+            };
+            Ok(SendResultDto {
+                sent_id,
+                token: send_res.token,
+                amount_grains: send_res.amount_grains,
+                fee_grains: send_res.fee_grains,
+                change_grains: send_res.change_grains,
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeSendP2pk"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeSendP2pk");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeSendHtlc(
+    mut env: JNIEnv,
+    _class: JClass,
+    fed_id_hex: JString,
+    amount_grains: jlong,
+    hash_alg: JString,
+    digest_hex: JString,
+    receiver_pk_hex: JString,
+    locktime_offset_secs: jlong,
+    memo: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<SendResultDto, String> {
+        let fed_str = get_req_string(&mut env, fed_id_hex, "fedIdHex")?;
+        let alg_str = get_req_string(&mut env, hash_alg, "hashAlg")?;
+        let digest_str = get_req_string(&mut env, digest_hex, "digestHex")?;
+        let receiver_str = get_req_string(&mut env, receiver_pk_hex, "receiverPkHex")?;
+        let memo_str = get_opt_string(&mut env, memo)?.unwrap_or_default();
+        if amount_grains <= 0 {
+            return Err("send amount must be positive".to_string());
+        }
+        if locktime_offset_secs <= 0 {
+            return Err("HTLC locktime offset must be > 0 seconds".to_string());
+        }
+        let fed_id = parse_hash32(&fed_str)?;
+        let digest = parse_hash32(&digest_str)?;
+        let receiver_pk = parse_pk83(&receiver_str)?;
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let send_res: SendResult = match alg_str.trim().to_ascii_lowercase().as_str() {
+                "sha256" | "htlc_sha256" | "0x03" => {
+                    let (res, _lock) = rt
+                        .block_on(w.htlc_create_sha256_note(
+                            &fed_id,
+                            amount_grains as u64,
+                            digest,
+                            receiver_pk,
+                            locktime_offset_secs as u64,
+                            &memo_str,
+                        ))
+                        .map_err(|e| format_wallet_error(&e))?;
+                    res
+                }
+                "blake3" | "htlc" | "0x02" => {
+                    let (res, _lock) = rt
+                        .block_on(w.htlc_create_note(
+                            &fed_id,
+                            amount_grains as u64,
+                            digest,
+                            receiver_pk,
+                            locktime_offset_secs as u64,
+                            &memo_str,
+                        ))
+                        .map_err(|e| format_wallet_error(&e))?;
+                    res
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported HTLC hash algorithm '{other}' (expected sha256 or blake3)"
+                    ));
+                }
+            };
+            let sent_id = if send_res.sent_id.is_empty() {
+                send_res.swap.request_id.clone()
+            } else {
+                send_res.sent_id
+            };
+            Ok(SendResultDto {
+                sent_id,
+                token: send_res.token,
+                amount_grains: send_res.amount_grains,
+                fee_grains: send_res.fee_grains,
+                change_grains: send_res.change_grains,
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeSendHtlc"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeSendHtlc");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeReceiveHtlcClaim(
+    mut env: JNIEnv,
+    _class: JClass,
+    token_str: JString,
+    preimage_hex: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<ReceiveResultDto, String> {
+        let raw_token = get_req_string(&mut env, token_str, "tokenStr")?;
+        let pre_str = get_req_string(&mut env, preimage_hex, "preimageHex")?;
+        let preimage = parse_hash32(&pre_str)?;
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let (note, _swap) = rt
+                .block_on(w.htlc_claim(raw_token.trim(), preimage))
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(ReceiveResultDto {
+                fed_id: hex::encode(note.fed_id),
+                amount_grains: note.amount,
+                tree_id: note.tree_id,
+                leaf_index: note.leaf_index,
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeReceiveHtlcClaim"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeReceiveHtlcClaim");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeReceiveHtlcRefund(
+    mut env: JNIEnv,
+    _class: JClass,
+    token_str: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<ReceiveResultDto, String> {
+        let raw_token = get_req_string(&mut env, token_str, "tokenStr")?;
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let (note, _swap) = rt
+                .block_on(w.htlc_refund(raw_token.trim()))
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(ReceiveResultDto {
+                fed_id: hex::encode(note.fed_id),
+                amount_grains: note.amount,
+                tree_id: note.tree_id,
+                leaf_index: note.leaf_index,
+                snapshot: build_snapshot(w),
+            })
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeReceiveHtlcRefund"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeReceiveHtlcRefund");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeCheckHtlcPreimage(
+    mut env: JNIEnv,
+    _class: JClass,
+    token_str: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<HtlcPreimageStatusDto, String> {
+        let raw_token = get_req_string(&mut env, token_str, "tokenStr")?;
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let status = rt
+                .block_on(w.htlc_check_preimage(raw_token.trim()))
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(htlc_preimage_status_to_dto(status))
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeCheckHtlcPreimage"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeCheckHtlcPreimage");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeCheckSentHtlcPreimage(
+    mut env: JNIEnv,
+    _class: JClass,
+    sent_id: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<HtlcPreimageStatusDto, String> {
+        let raw_id = get_req_string(&mut env, sent_id, "sentId")?;
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err("missing required parameter 'sentId'".to_string());
+        }
+        let rt = runtime()?;
+        with_active_wallet(|w| {
+            let status = rt
+                .block_on(w.htlc_check_sent_preimage(trimmed))
+                .map_err(|e| format_wallet_error(&e))?;
+            Ok(htlc_preimage_status_to_dto(status))
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeCheckSentHtlcPreimage"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeCheckSentHtlcPreimage");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativePrepareReceiveSecrets(
+    mut env: JNIEnv,
+    _class: JClass,
+    fed_id_hex: JString,
+    target_count: jint,
+    prepared_dir: JString,
+    network: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<PreparedReceiveStatusDto, String> {
+        let fed_str = get_req_string(&mut env, fed_id_hex, "fedIdHex")?;
+        let dir_str = get_req_string(&mut env, prepared_dir, "preparedDir")?;
+        let net_str = get_req_string(&mut env, network, "network")?;
+        if target_count <= 0 || (target_count as usize) > MAX_PREPARED_RECEIVE_SECRETS {
+            return Err(format!(
+                "targetCount must be between 1 and {MAX_PREPARED_RECEIVE_SECRETS}"
+            ));
+        }
+        let fed_id = parse_hash32(&fed_str)?;
+        let net = parse_network(&net_str)?;
+        let bundle = with_active_wallet(|w| {
+            w.prepare_receive_secrets(&fed_id, target_count as u32)
+                .map_err(|e| format_wallet_error(&e))
+        })?;
+        let mut store = PreparedReceiveStore::open_or_create(&dir_str, net, None)
+            .map_err(|e| format_wallet_error(&e))?;
+        store
+            .store_bundle(bundle)
+            .map_err(|e| format_wallet_error(&e))?;
+        Ok(build_prepared_status(&store, Some(fed_id)))
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativePrepareReceiveSecrets"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativePrepareReceiveSecrets");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeGetPreparedReceiveStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    prepared_dir: JString,
+    network: JString,
+    fed_id_hex: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<PreparedReceiveStatusDto, String> {
+        let dir_str = get_req_string(&mut env, prepared_dir, "preparedDir")?;
+        let net_str = get_req_string(&mut env, network, "network")?;
+        let fed_opt = get_opt_string(&mut env, fed_id_hex)?;
+        let net = parse_network(&net_str)?;
+        let fed_id_opt = match fed_opt {
+            Some(f) => Some(parse_hash32(&f)?),
+            None => None,
+        };
+        let store = PreparedReceiveStore::open_or_create(&dir_str, net, None)
+            .map_err(|e| format_wallet_error(&e))?;
+        Ok(build_prepared_status(&store, fed_id_opt))
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeGetPreparedReceiveStatus"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeGetPreparedReceiveStatus");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeReceivePrepared(
+    mut env: JNIEnv,
+    _class: JClass,
+    prepared_dir: JString,
+    network: JString,
+    token_str: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<PreparedReceiveResultDto, String> {
+        let dir_str = get_req_string(&mut env, prepared_dir, "preparedDir")?;
+        let net_str = get_req_string(&mut env, network, "network")?;
+        let raw_token = get_req_string(&mut env, token_str, "tokenStr")?;
+        let net = parse_network(&net_str)?;
+        let rt = runtime()?;
+        let mut store = PreparedReceiveStore::open_or_create(&dir_str, net, None)
+            .map_err(|e| format_wallet_error(&e))?;
+        let receipt = rt
+            .block_on(store.receive(raw_token.trim()))
+            .map_err(|e| format_wallet_error(&e))?;
+        let fed_id = receipt.note.fed_id;
+        let remaining = store.available_secret_count(&fed_id, None);
+        let pending_count = store.pending_receipts().len();
+        Ok(PreparedReceiveResultDto {
+            receipt_id: receipt.id,
+            fed_id: hex::encode(fed_id),
+            amount_grains: receipt.note.amount,
+            tree_id: receipt.note.tree_id,
+            leaf_index: receipt.note.leaf_index,
+            remaining_available_count: remaining,
+            pending_receipt_count: pending_count,
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeReceivePrepared"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeReceivePrepared");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeRecoverPreparedPending(
+    mut env: JNIEnv,
+    _class: JClass,
+    prepared_dir: JString,
+    network: JString,
+    fed_id_hex: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<PreparedReceiveStatusDto, String> {
+        let dir_str = get_req_string(&mut env, prepared_dir, "preparedDir")?;
+        let net_str = get_req_string(&mut env, network, "network")?;
+        let fed_opt = get_opt_string(&mut env, fed_id_hex)?;
+        let net = parse_network(&net_str)?;
+        let fed_id_opt = match fed_opt {
+            Some(f) => Some(parse_hash32(&f)?),
+            None => None,
+        };
+        let rt = runtime()?;
+        let mut store = PreparedReceiveStore::open_or_create(&dir_str, net, None)
+            .map_err(|e| format_wallet_error(&e))?;
+        let _summary = rt
+            .block_on(store.recover_pending())
+            .map_err(|e| format_wallet_error(&e))?;
+        Ok(build_prepared_status(&store, fed_id_opt))
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeRecoverPreparedPending"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeRecoverPreparedPending");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeAbsorbPreparedReceipts(
+    mut env: JNIEnv,
+    _class: JClass,
+    prepared_dir: JString,
+    network: JString,
+) -> jstring {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<AbsorbPreparedResultDto, String> {
+        let dir_str = get_req_string(&mut env, prepared_dir, "preparedDir")?;
+        let net_str = get_req_string(&mut env, network, "network")?;
+        let net = parse_network(&net_str)?;
+        let rt = runtime()?;
+
+        let mut store = PreparedReceiveStore::open_or_create(&dir_str, net, None)
+            .map_err(|e| format_wallet_error(&e))?;
+        // Recover any interrupted prepared WAL entries best-effort before absorbing receipts.
+        let _ = rt.block_on(store.recover_pending());
+        let receipts = store.pending_receipts();
+        if receipts.is_empty() {
+            let snap = with_active_wallet(|w| Ok(build_snapshot(w)))?;
+            return Ok(AbsorbPreparedResultDto {
+                imported_count: 0,
+                total_imported_grains: 0,
+                acknowledged_count: 0,
+                snapshot: snap,
+            });
+        }
+
+        let (imported_count, total_imported_grains, ack_ids, snap) = with_active_wallet(|w| {
+            let imported = rt
+                .block_on(w.import_prepared_receives(&receipts))
+                .map_err(|e| format_wallet_error(&e))?;
+            let mut newly_imported = 0usize;
+            let mut grains = 0u64;
+            let mut ids = Vec::with_capacity(receipts.len());
+            for (receipt, (note, inserted)) in receipts.iter().zip(imported.into_iter()) {
+                ids.push(receipt.id.clone());
+                if inserted {
+                    newly_imported += 1;
+                    grains = grains.saturating_add(note.amount);
+                }
+            }
+            Ok((newly_imported, grains, ids, build_snapshot(w)))
+        })?;
+
+        let acknowledged_count = store
+            .acknowledge_imported(&ack_ids)
+            .map_err(|e| format_wallet_error(&e))?;
+
+        Ok(AbsorbPreparedResultDto {
+            imported_count,
+            total_imported_grains,
+            acknowledged_count,
+            snapshot: snap,
+        })
+    }));
+
+    match result {
+        Ok(res) => return_json_or_throw(&mut env, res, "nativeAbsorbPreparedReceipts"),
+        Err(_) => {
+            throw_runtime_exception(&mut env, "native panic in nativeAbsorbPreparedReceipts");
             std::ptr::null_mut()
         }
     }
@@ -1688,6 +2629,8 @@ mod tests {
                 epoch_id: 1,
                 epoch_timestamp: 1_700_000_000,
                 bft_epoch_seq: None,
+                supported_lock_tags: vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256],
+                htlc_preimage_disclosure: true,
             },
             guardian_urls: vec![url.to_string()],
             soft_balance_cap_grains: 10_000_000_000,
@@ -2279,5 +3222,173 @@ mod tests {
 
         let other_err = WalletError::Timeout("timed out".into());
         assert_eq!(format_wallet_error(&other_err), other_err.to_string());
+
+        let locked_err = WalletError::UnlockRequired {
+            reason: UnlockRequiredReason::LockedToken,
+            detail: "HTLC".into(),
+        };
+        assert!(format_wallet_error(&locked_err).starts_with("UNLOCK_REQUIRED:LOCKED_TOKEN:"));
+    }
+
+    #[test]
+    fn subseed_provisioning_status_and_isolated_subseed_wallet_snapshot() {
+        let unique = format!(
+            "scruple-ecash-subseed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root_dir = std::env::temp_dir().join(&unique);
+        let primary_dir = root_dir.join("primary");
+        let sub_dir = root_dir.join("sub1");
+
+        let (mut primary, mnemonic) = Wallet::init(&primary_dir, Network::Testnet, None, None).unwrap();
+        let snap0 = build_snapshot(&primary);
+        assert!(!snap0.is_sub_seed);
+        assert_eq!(snap0.subseed_index, None);
+        assert!(snap0.subseed_allocation_confirmed);
+        assert_eq!(snap0.next_subseed_index, 1);
+
+        let (idx1, token1) = primary
+            .provision_next_sub_seed(Some("Android Phone".into()))
+            .unwrap();
+        assert_eq!(idx1, 1);
+        assert!(token1.starts_with("xslsubA"));
+
+        primary
+            .set_sub_seed_status(1, SubSeedSlotStatus::Retired, None)
+            .unwrap();
+        // Cannot reactivate retired slot (SIP-0003 §3.5 monotonic status)
+        assert!(primary
+            .set_sub_seed_status(1, SubSeedSlotStatus::Active, None)
+            .is_err());
+
+        let snap1 = build_snapshot(&primary);
+        assert_eq!(snap1.next_subseed_index, 2);
+        assert_eq!(snap1.provisioned_subseeds.len(), 1);
+        assert_eq!(snap1.provisioned_subseeds[0].subseed_index, 1);
+        assert_eq!(snap1.provisioned_subseeds[0].label, "Android Phone");
+        assert_eq!(snap1.provisioned_subseeds[0].status, "RETIRED");
+        let snap1_json = serde_json::to_string(&snap1).unwrap();
+        assert!(!snap1_json.contains(token1.as_str()));
+        assert!(!snap1_json.contains(&mnemonic));
+
+        // Open isolated sub-seed wallet from token1
+        let sub_wallet =
+            Wallet::from_sub_seed(&sub_dir, Network::Testnet, &token1, None, None).unwrap();
+        assert!(sub_wallet.is_sub_seed());
+        assert_eq!(sub_wallet.subseed_index(), Some(1));
+        assert!(sub_wallet.mnemonic_opt().is_none());
+        let sub_snap = build_snapshot(&sub_wallet);
+        assert!(sub_snap.is_sub_seed);
+        assert_eq!(sub_snap.subseed_index, Some(1));
+        assert!(!sub_snap.subseed_allocation_confirmed);
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn extract_lock_meta_identifies_p2pk_blake3_htlc_and_sha256_htlc() {
+        use scruple_cash_core::{HtlcLock, HtlcSha256Lock};
+
+        let rx_pk = [0x11u8; PK_LEN];
+        let rf_pk = [0x22u8; PK_LEN];
+        let digest = [0x33u8; 32];
+
+        let p2pk_bytes = LockDescriptor::P2pk(P2pkLock {
+            receiver_pk: rx_pk,
+            locktime: 1_800_000_000,
+            refund_pk: rf_pk,
+        })
+        .to_bytes();
+        let m1 = extract_lock_meta(Some(&p2pk_bytes));
+        assert_eq!(m1.lock_type.as_deref(), Some("p2pk"));
+        assert_eq!(m1.lock_tag, Some(LOCK_TAG_P2PK));
+        assert_eq!(m1.locktime, Some(1_800_000_000));
+        assert_eq!(m1.htlc_digest_hex, None);
+
+        let b3_bytes = LockDescriptor::Htlc(HtlcLock {
+            htlc_digest: digest,
+            receiver_pk: rx_pk,
+            locktime: 1_800_003_600,
+            refund_pk: rf_pk,
+        })
+        .to_bytes();
+        let m2 = extract_lock_meta(Some(&b3_bytes));
+        assert_eq!(m2.lock_type.as_deref(), Some("htlc"));
+        assert_eq!(m2.lock_tag, Some(LOCK_TAG_HTLC));
+        assert_eq!(m2.htlc_digest_hex.as_deref(), Some(hex::encode(digest).as_str()));
+
+        let sha_bytes = LockDescriptor::HtlcSha256(HtlcSha256Lock {
+            htlc_digest: digest,
+            receiver_pk: rx_pk,
+            locktime: 1_800_007_200,
+            refund_pk: rf_pk,
+        })
+        .to_bytes();
+        let m3 = extract_lock_meta(Some(&sha_bytes));
+        assert_eq!(m3.lock_type.as_deref(), Some("htlc_sha256"));
+        assert_eq!(m3.lock_tag, Some(LOCK_TAG_HTLC_SHA256));
+        assert_eq!(m3.htlc_digest_hex.as_deref(), Some(hex::encode(digest).as_str()));
+        assert_eq!(m3.locktime, Some(1_800_007_200));
+    }
+
+    #[test]
+    fn prepared_receive_secrets_store_and_status_work_end_to_end() {
+        let unique = format!(
+            "scruple-ecash-prepared-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root_dir = std::env::temp_dir().join(&unique);
+        let wallet_dir = root_dir.join("wallet");
+        let prep_dir = root_dir.join("prepared");
+
+        let (mut wallet, _mnemonic) = Wallet::init(&wallet_dir, Network::Testnet, None, None).unwrap();
+        let (cold_pk, _) = scruple_cash_core::generate_keypair_from_seed([0x01u8; 32]);
+        let (hot_pk, _) = scruple_cash_core::generate_keypair_from_seed([0x02u8; 32]);
+        let guardian = scruple_cash_core::GuardianDescriptor {
+            guardian_id: 0,
+            name: "g0".into(),
+            url: "https://prep.mint".into(),
+            mldsa65_pk: vec![0x42u8; 1952],
+            cold_master_pk: cold_pk,
+            hot_master_pk: hot_pk,
+        };
+        let mut fed_rec = dummy_fed_record([0x55u8; 32], "https://prep.mint");
+        fed_rec.info.custody.guardians = vec![guardian];
+        // Compute genuine federation_id so PreparedReceiveBundle::validate() passes!
+        let real_fed_id = scruple_cash_core::compute_federation_id(
+            fed_rec.info.custody.threshold,
+            fed_rec.info.custody.guardians_total,
+            fed_rec.info.suite_id,
+            &fed_rec.info.custody.guardians,
+        )
+        .unwrap();
+        fed_rec.info.federation_id = real_fed_id;
+        wallet
+            .data_mut()
+            .federations
+            .insert(hex::encode(real_fed_id), fed_rec);
+        wallet.save().unwrap();
+
+        let bundle = wallet.prepare_receive_secrets(&real_fed_id, 6).unwrap();
+        assert_eq!(bundle.secrets.len(), 6);
+
+        let mut store = PreparedReceiveStore::open_or_create(&prep_dir, Network::Testnet, None).unwrap();
+        let added = store.store_bundle(bundle).unwrap();
+        assert_eq!(added, 6);
+
+        let status = build_prepared_status(&store, Some(real_fed_id));
+        assert_eq!(status.available_secret_count, 6);
+        assert_eq!(status.pending_receipt_count, 0);
+        assert_eq!(status.pending_wal_count, 0);
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

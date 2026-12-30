@@ -68,6 +68,89 @@ interface EcashBackend {
     fun dismissSentToken(sentId: String): EcashSnapshotDto
 
     fun exportMnemonic(): String
+
+    fun openOrInitSubSeed(
+        walletDir: String,
+        network: String,
+        subSeedToken: String,
+        passphrase: String?,
+        defaultSoftCapGrains: Long = EcashConstants.DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+    ): EcashSnapshotDto = throw UnsupportedOperationException("openOrInitSubSeed not implemented")
+
+    fun confirmNextSubSeedIndex(minNextIndex: Int): EcashSnapshotDto =
+        throw UnsupportedOperationException("confirmNextSubSeedIndex not implemented")
+
+    fun provisionNextSubSeed(label: String? = null): EcashProvisionSubSeedResultDto =
+        throw UnsupportedOperationException("provisionNextSubSeed not implemented")
+
+    fun deriveSubSeedToken(subseedIndex: Int): EcashProvisionSubSeedResultDto =
+        throw UnsupportedOperationException("deriveSubSeedToken not implemented")
+
+    fun setSubSeedStatus(subseedIndex: Int, status: String, label: String? = null): EcashSnapshotDto =
+        throw UnsupportedOperationException("setSubSeedStatus not implemented")
+
+    fun sendP2pk(
+        fedIdHex: String,
+        amountGrains: Long,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): EcashSendResultDto = throw UnsupportedOperationException("sendP2pk not implemented")
+
+    fun sendHtlc(
+        fedIdHex: String,
+        amountGrains: Long,
+        hashAlg: EcashHtlcHashAlg,
+        digestHex: String,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): EcashSendResultDto = throw UnsupportedOperationException("sendHtlc not implemented")
+
+    fun receiveHtlcClaim(tokenStr: String, preimageHex: String): EcashReceiveResultDto =
+        throw UnsupportedOperationException("receiveHtlcClaim not implemented")
+
+    fun receiveHtlcRefund(tokenStr: String): EcashReceiveResultDto =
+        throw UnsupportedOperationException("receiveHtlcRefund not implemented")
+
+    fun checkHtlcPreimage(tokenStr: String): EcashHtlcPreimageStatusDto =
+        throw UnsupportedOperationException("checkHtlcPreimage not implemented")
+
+    fun checkSentHtlcPreimage(sentId: String): EcashHtlcPreimageStatusDto =
+        throw UnsupportedOperationException("checkSentHtlcPreimage not implemented")
+
+    fun prepareReceiveSecrets(
+        fedIdHex: String,
+        targetCount: Int,
+        preparedDir: String,
+        network: String,
+    ): EcashPreparedReceiveStatusDto =
+        throw UnsupportedOperationException("prepareReceiveSecrets not implemented")
+
+    fun getPreparedReceiveStatus(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String? = null,
+    ): EcashPreparedReceiveStatusDto = EcashPreparedReceiveStatusDto(network = network)
+
+    fun receivePrepared(
+        preparedDir: String,
+        network: String,
+        tokenStr: String,
+    ): EcashPreparedReceiveResultDto =
+        throw UnsupportedOperationException("receivePrepared not implemented")
+
+    fun recoverPreparedPending(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String? = null,
+    ): EcashPreparedReceiveStatusDto = EcashPreparedReceiveStatusDto(network = network)
+
+    fun absorbPreparedReceipts(
+        preparedDir: String,
+        network: String,
+    ): EcashAbsorbPreparedResultDto =
+        throw UnsupportedOperationException("absorbPreparedReceipts not implemented")
 }
 
 object NativeEcashBackend : EcashBackend {
@@ -164,4 +247,108 @@ object NativeEcashBackend : EcashBackend {
         json.decodeFromString(EcashNative.dismissSentToken(sentId))
 
     override fun exportMnemonic(): String = EcashNative.exportMnemonic()
+
+    override fun openOrInitSubSeed(
+        walletDir: String,
+        network: String,
+        subSeedToken: String,
+        passphrase: String?,
+        defaultSoftCapGrains: Long,
+    ): EcashSnapshotDto = json.decodeFromString(
+        EcashNative.openOrInitSubSeed(walletDir, network, subSeedToken, passphrase, defaultSoftCapGrains),
+    )
+
+    override fun confirmNextSubSeedIndex(minNextIndex: Int): EcashSnapshotDto =
+        json.decodeFromString(EcashNative.confirmNextSubSeedIndex(minNextIndex))
+
+    override fun provisionNextSubSeed(label: String?): EcashProvisionSubSeedResultDto =
+        json.decodeFromString(EcashNative.provisionNextSubSeed(label))
+
+    override fun deriveSubSeedToken(subseedIndex: Int): EcashProvisionSubSeedResultDto =
+        json.decodeFromString(EcashNative.deriveSubSeedToken(subseedIndex))
+
+    override fun setSubSeedStatus(subseedIndex: Int, status: String, label: String?): EcashSnapshotDto =
+        json.decodeFromString(EcashNative.setSubSeedStatus(subseedIndex, status, label))
+
+    override fun sendP2pk(
+        fedIdHex: String,
+        amountGrains: Long,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): EcashSendResultDto = json.decodeFromString(
+        EcashNative.sendP2pk(fedIdHex, amountGrains, receiverPkHex, locktimeOffsetSecs, memo),
+    )
+
+    override fun sendHtlc(
+        fedIdHex: String,
+        amountGrains: Long,
+        hashAlg: EcashHtlcHashAlg,
+        digestHex: String,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): EcashSendResultDto = json.decodeFromString(
+        EcashNative.sendHtlc(
+            fedIdHex,
+            amountGrains,
+            hashAlg.wireValue,
+            digestHex,
+            receiverPkHex,
+            locktimeOffsetSecs,
+            memo,
+        ),
+    )
+
+    override fun receiveHtlcClaim(tokenStr: String, preimageHex: String): EcashReceiveResultDto =
+        json.decodeFromString(EcashNative.receiveHtlcClaim(tokenStr, preimageHex))
+
+    override fun receiveHtlcRefund(tokenStr: String): EcashReceiveResultDto =
+        json.decodeFromString(EcashNative.receiveHtlcRefund(tokenStr))
+
+    override fun checkHtlcPreimage(tokenStr: String): EcashHtlcPreimageStatusDto =
+        json.decodeFromString(EcashNative.checkHtlcPreimage(tokenStr))
+
+    override fun checkSentHtlcPreimage(sentId: String): EcashHtlcPreimageStatusDto =
+        json.decodeFromString(EcashNative.checkSentHtlcPreimage(sentId))
+
+    override fun prepareReceiveSecrets(
+        fedIdHex: String,
+        targetCount: Int,
+        preparedDir: String,
+        network: String,
+    ): EcashPreparedReceiveStatusDto = json.decodeFromString(
+        EcashNative.prepareReceiveSecrets(fedIdHex, targetCount, preparedDir, network),
+    )
+
+    override fun getPreparedReceiveStatus(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String?,
+    ): EcashPreparedReceiveStatusDto = json.decodeFromString(
+        EcashNative.getPreparedReceiveStatus(preparedDir, network, fedIdHex),
+    )
+
+    override fun receivePrepared(
+        preparedDir: String,
+        network: String,
+        tokenStr: String,
+    ): EcashPreparedReceiveResultDto = json.decodeFromString(
+        EcashNative.receivePrepared(preparedDir, network, tokenStr),
+    )
+
+    override fun recoverPreparedPending(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String?,
+    ): EcashPreparedReceiveStatusDto = json.decodeFromString(
+        EcashNative.recoverPreparedPending(preparedDir, network, fedIdHex),
+    )
+
+    override fun absorbPreparedReceipts(
+        preparedDir: String,
+        network: String,
+    ): EcashAbsorbPreparedResultDto = json.decodeFromString(
+        EcashNative.absorbPreparedReceipts(preparedDir, network),
+    )
 }

@@ -47,9 +47,13 @@ data class EcashFederationDto(
     @SerialName("unclaimed_sent_grains") val unclaimedSentGrains: Long = 0L,
     @SerialName("unspent_note_count") val unspentNoteCount: Int = 0,
     @SerialName("soft_balance_cap_grains") val softBalanceCapGrains: Long = EcashConstants.DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+    @SerialName("supported_lock_tags") val supportedLockTags: List<Int> = listOf(1, 2),
+    @SerialName("htlc_preimage_disclosure") val htlcPreimageDisclosure: Boolean = false,
 ) {
     val isMigrating: Boolean get() = status.equals("MIGRATING", ignoreCase = true)
     val isSingleNodeDev: Boolean get() = custodyMode.equals("single_node_dev", ignoreCase = true)
+    val supportsHtlcSha256: Boolean get() = 3 in supportedLockTags
+    fun supportsLockTag(tag: Int): Boolean = tag in supportedLockTags
     val displayName: String
         get() {
             val hosts = guardianUrls.mapNotNull { url ->
@@ -139,12 +143,26 @@ data class EcashSentTokenDto(
     @SerialName("created_unix") val createdUnix: Long = 0L,
     val state: String = "UNCLAIMED",
     @SerialName("has_lock_descriptor") val hasLockDescriptor: Boolean = false,
+    @SerialName("lock_type") val lockType: String? = null,
+    @SerialName("lock_tag") val lockTag: Int? = null,
+    @SerialName("htlc_digest_hex") val htlcDigestHex: String? = null,
+    val locktime: Long? = null,
 ) {
     val isUnclaimed: Boolean get() = state.equals("UNCLAIMED", ignoreCase = true)
     val isClaimed: Boolean get() = state.equals("CLAIMED", ignoreCase = true)
     val isReclaimed: Boolean get() = state.equals("RECLAIMED", ignoreCase = true)
     val isTerminal: Boolean get() = isClaimed || isReclaimed
+    val isHtlc: Boolean get() = lockType.equals("htlc", ignoreCase = true) || lockType.equals("htlc_sha256", ignoreCase = true)
+    val isP2pk: Boolean get() = lockType.equals("p2pk", ignoreCase = true)
 }
+
+@Serializable
+data class EcashProvisionedSubSeedDto(
+    @SerialName("subseed_index") val subseedIndex: Int,
+    val label: String = "",
+    @SerialName("created_unix") val createdUnix: Long = 0L,
+    val status: String = "ACTIVE",
+)
 
 @Serializable
 data class EcashSnapshotDto(
@@ -158,6 +176,11 @@ data class EcashSnapshotDto(
     @SerialName("total_pending_withdrawal_grains") val totalPendingWithdrawalGrains: Long = 0L,
     @SerialName("total_unclaimed_sent_grains") val totalUnclaimedSentGrains: Long = 0L,
     @SerialName("pending_receive_count") val pendingReceiveCount: Int = 0,
+    @SerialName("is_sub_seed") val isSubSeed: Boolean = false,
+    @SerialName("subseed_index") val subseedIndex: Int? = null,
+    @SerialName("subseed_allocation_confirmed") val subseedAllocationConfirmed: Boolean = true,
+    @SerialName("next_subseed_index") val nextSubseedIndex: Int = 1,
+    @SerialName("provisioned_subseeds") val provisionedSubseeds: List<EcashProvisionedSubSeedDto> = emptyList(),
     val federations: List<EcashFederationDto> = emptyList(),
     val notes: List<EcashNoteDto> = emptyList(),
     @SerialName("pending_mint_quotes") val pendingMintQuotes: List<EcashMintQuoteDto> = emptyList(),
@@ -307,7 +330,72 @@ data class EcashTokenPreviewDto(
     @SerialName("note_count") val noteCount: Int = 1,
     @SerialName("total_amount_grains") val totalAmountGrains: Long = 0L,
     @SerialName("has_lock_descriptor") val hasLockDescriptor: Boolean = false,
+    @SerialName("lock_type") val lockType: String? = null,
+    @SerialName("lock_tag") val lockTag: Int? = null,
+    @SerialName("htlc_digest_hex") val htlcDigestHex: String? = null,
+    @SerialName("receiver_pk_hex") val receiverPkHex: String? = null,
+    @SerialName("refund_pk_hex") val refundPkHex: String? = null,
+    val locktime: Long? = null,
+) {
+    val isHtlc: Boolean get() = lockType.equals("htlc", ignoreCase = true) || lockType.equals("htlc_sha256", ignoreCase = true)
+    val isHtlcSha256: Boolean get() = lockType.equals("htlc_sha256", ignoreCase = true)
+    val isP2pk: Boolean get() = lockType.equals("p2pk", ignoreCase = true)
+}
+
+@Serializable
+data class EcashProvisionSubSeedResultDto(
+    @SerialName("subseed_index") val subseedIndex: Int,
+    val token: String,
+    val snapshot: EcashSnapshotDto,
 )
+
+@Serializable
+data class EcashHtlcPreimageStatusDto(
+    val status: String,
+    @SerialName("preimage_hex") val preimageHex: String? = null,
+) {
+    val isClaimed: Boolean get() = status.equals("CLAIMED", ignoreCase = true) && !preimageHex.isNullOrBlank()
+}
+
+@Serializable
+data class EcashPreparedReceiveStatusDto(
+    val network: String = "mainnet",
+    @SerialName("available_secret_count") val availableSecretCount: Int = 0,
+    @SerialName("pending_receipt_count") val pendingReceiptCount: Int = 0,
+    @SerialName("pending_wal_count") val pendingWalCount: Int = 0,
+    @SerialName("pending_receipts_total_grains") val pendingReceiptsTotalGrains: Long = 0L,
+)
+
+@Serializable
+data class EcashPreparedReceiveResultDto(
+    @SerialName("receipt_id") val receiptId: String,
+    @SerialName("fed_id") val fedId: String,
+    @SerialName("amount_grains") val amountGrains: Long,
+    @SerialName("tree_id") val treeId: Int,
+    @SerialName("leaf_index") val leafIndex: Int,
+    @SerialName("remaining_available_count") val remainingAvailableCount: Int = 0,
+    @SerialName("pending_receipt_count") val pendingReceiptCount: Int = 0,
+)
+
+@Serializable
+data class EcashAbsorbPreparedResultDto(
+    @SerialName("imported_count") val importedCount: Int = 0,
+    @SerialName("total_imported_grains") val totalImportedGrains: Long = 0L,
+    @SerialName("acknowledged_count") val acknowledgedCount: Int = 0,
+    val snapshot: EcashSnapshotDto,
+)
+
+enum class EcashHtlcHashAlg(val wireValue: String, val label: String) {
+    SHA256("sha256", "SHA-256 (Lightning 0x03)"),
+    BLAKE3("blake3", "BLAKE3 (Scruple 0x02)"),
+}
+
+enum class EcashSendLockMode(val label: String) {
+    BEARER("Bearer"),
+    P2PK("P2PK Lock"),
+    HTLC_SHA256("HTLC SHA-256"),
+    HTLC_BLAKE3("HTLC BLAKE3"),
+}
 
 enum class EcashMeltSpeed(val wireValue: String, val label: String) {
     BATCHED("batched", "Batched"),

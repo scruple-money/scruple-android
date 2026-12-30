@@ -164,6 +164,140 @@ object EcashNative {
         return nativeExportMnemonic()
     }
 
+    fun openOrInitSubSeed(
+        walletDir: String,
+        network: String,
+        subSeedToken: String,
+        passphrase: String?,
+        defaultSoftCapGrains: Long,
+    ): String {
+        requireLoaded()
+        return nativeOpenOrInitSubSeed(
+            walletDir = walletDir,
+            network = network,
+            subSeedToken = subSeedToken,
+            passphrase = passphrase.orEmpty(),
+            defaultSoftCapGrains = defaultSoftCapGrains,
+        )
+    }
+
+    fun confirmNextSubSeedIndex(minNextIndex: Int): String {
+        requireLoaded()
+        return nativeConfirmNextSubSeedIndex(minNextIndex)
+    }
+
+    fun provisionNextSubSeed(label: String?): String {
+        requireLoaded()
+        return nativeProvisionNextSubSeed(label.orEmpty())
+    }
+
+    fun deriveSubSeedToken(subseedIndex: Int): String {
+        requireLoaded()
+        return nativeDeriveSubSeedToken(subseedIndex)
+    }
+
+    fun setSubSeedStatus(subseedIndex: Int, status: String, label: String?): String {
+        requireLoaded()
+        return nativeSetSubSeedStatus(subseedIndex, status, label.orEmpty())
+    }
+
+    fun sendP2pk(
+        fedIdHex: String,
+        amountGrains: Long,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): String {
+        requireLoaded()
+        return nativeSendP2pk(fedIdHex, amountGrains, receiverPkHex, locktimeOffsetSecs, memo)
+    }
+
+    fun sendHtlc(
+        fedIdHex: String,
+        amountGrains: Long,
+        hashAlg: String,
+        digestHex: String,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): String {
+        requireLoaded()
+        return nativeSendHtlc(
+            fedIdHex,
+            amountGrains,
+            hashAlg,
+            digestHex,
+            receiverPkHex,
+            locktimeOffsetSecs,
+            memo,
+        )
+    }
+
+    fun receiveHtlcClaim(tokenStr: String, preimageHex: String): String {
+        requireLoaded()
+        return nativeReceiveHtlcClaim(tokenStr, preimageHex)
+    }
+
+    fun receiveHtlcRefund(tokenStr: String): String {
+        requireLoaded()
+        return nativeReceiveHtlcRefund(tokenStr)
+    }
+
+    fun checkHtlcPreimage(tokenStr: String): String {
+        requireLoaded()
+        return nativeCheckHtlcPreimage(tokenStr)
+    }
+
+    fun checkSentHtlcPreimage(sentId: String): String {
+        requireLoaded()
+        return nativeCheckSentHtlcPreimage(sentId)
+    }
+
+    fun prepareReceiveSecrets(
+        fedIdHex: String,
+        targetCount: Int,
+        preparedDir: String,
+        network: String,
+    ): String {
+        requireLoaded()
+        return nativePrepareReceiveSecrets(fedIdHex, targetCount, preparedDir, network)
+    }
+
+    fun getPreparedReceiveStatus(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String?,
+    ): String {
+        requireLoaded()
+        return nativeGetPreparedReceiveStatus(preparedDir, network, fedIdHex.orEmpty())
+    }
+
+    fun receivePrepared(
+        preparedDir: String,
+        network: String,
+        tokenStr: String,
+    ): String {
+        requireLoaded()
+        return nativeReceivePrepared(preparedDir, network, tokenStr)
+    }
+
+    fun recoverPreparedPending(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String?,
+    ): String {
+        requireLoaded()
+        return nativeRecoverPreparedPending(preparedDir, network, fedIdHex.orEmpty())
+    }
+
+    fun absorbPreparedReceipts(
+        preparedDir: String,
+        network: String,
+    ): String {
+        requireLoaded()
+        return nativeAbsorbPreparedReceipts(preparedDir, network)
+    }
+
     @JvmStatic
     private external fun nativeOpenOrInit(
         walletDir: String,
@@ -245,4 +379,96 @@ object EcashNative {
 
     @JvmStatic
     private external fun nativeExportMnemonic(): String
+
+    @JvmStatic
+    private external fun nativeOpenOrInitSubSeed(
+        walletDir: String,
+        network: String,
+        subSeedToken: String,
+        passphrase: String,
+        defaultSoftCapGrains: Long,
+    ): String
+
+    @JvmStatic
+    private external fun nativeConfirmNextSubSeedIndex(minNextIndex: Int): String
+
+    @JvmStatic
+    private external fun nativeProvisionNextSubSeed(label: String): String
+
+    @JvmStatic
+    private external fun nativeDeriveSubSeedToken(subseedIndex: Int): String
+
+    @JvmStatic
+    private external fun nativeSetSubSeedStatus(
+        subseedIndex: Int,
+        status: String,
+        label: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeSendP2pk(
+        fedIdHex: String,
+        amountGrains: Long,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeSendHtlc(
+        fedIdHex: String,
+        amountGrains: Long,
+        hashAlg: String,
+        digestHex: String,
+        receiverPkHex: String,
+        locktimeOffsetSecs: Long,
+        memo: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeReceiveHtlcClaim(tokenStr: String, preimageHex: String): String
+
+    @JvmStatic
+    private external fun nativeReceiveHtlcRefund(tokenStr: String): String
+
+    @JvmStatic
+    private external fun nativeCheckHtlcPreimage(tokenStr: String): String
+
+    @JvmStatic
+    private external fun nativeCheckSentHtlcPreimage(sentId: String): String
+
+    @JvmStatic
+    private external fun nativePrepareReceiveSecrets(
+        fedIdHex: String,
+        targetCount: Int,
+        preparedDir: String,
+        network: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeGetPreparedReceiveStatus(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeReceivePrepared(
+        preparedDir: String,
+        network: String,
+        tokenStr: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeRecoverPreparedPending(
+        preparedDir: String,
+        network: String,
+        fedIdHex: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeAbsorbPreparedReceipts(
+        preparedDir: String,
+        network: String,
+    ): String
 }
