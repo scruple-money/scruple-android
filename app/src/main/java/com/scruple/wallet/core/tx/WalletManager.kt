@@ -91,6 +91,37 @@ object WalletManager {
         }
     }
 
+    /**
+     * Create or recover an isolated SIP-0003 sub-wallet from a checksummed `xslsubA...`
+     * portable sub-seed envelope, pre-deriving [gapLimit] initial even receive addresses.
+     *
+     * Never persists master mnemonic material (`mnemonicEntropyHex = null`) and records
+     * `subseedIndex` (`>= 1`) so nested sub-seed derivation is strictly refused.
+     */
+    fun fromSubSeed(
+        token: String,
+        gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
+        backend: SqisignBackend = NativeSqisignBackend,
+    ): WalletData {
+        val decoded = com.scruple.wallet.core.crypto.SubSeed.decodeSubSeedToken(token.trim())
+        return try {
+            var wallet = WalletData(
+                masterSeedHex = HexCodec.encode(decoded.subSeed),
+                mnemonicEntropyHex = null,
+                subseedIndex = decoded.subseedIndex,
+                nextIndex = 0L,
+                nextReceiveIndex = 0L,
+                nextChangeIndex = 1L,
+            )
+            repeat(gapLimit.coerceAtLeast(0)) {
+                wallet = nextReceiveAddress(wallet, backend).first
+            }
+            wallet
+        } finally {
+            decoded.zeroize()
+        }
+    }
+
     /** Derive (or return existing) SQIsign keypair at HD [index] without mutating [wallet]. */
     fun deriveKeyAt(
         wallet: WalletData,

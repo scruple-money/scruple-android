@@ -419,6 +419,55 @@ class WalletRepository(
         }
     }
 
+    /**
+     * Create or recover an isolated SIP-0003 sub-wallet from a portable `xslsubA...` envelope.
+     */
+    suspend fun recoverFromSubSeed(
+        name: String,
+        subSeedToken: String,
+        passphrase: String? = null,
+        gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
+    ): Result<WalletFileInfo> = mutex.withLock {
+        runCatchingCancelSafe {
+            check(!renameRecoveryRequired) { "Restart the app to recover the pending wallet rename" }
+            val (wallet, info) = walletStore.importWalletFromSubSeed(name, subSeedToken, passphrase, gapLimit)
+            val session = UnlockedWalletSession(
+                name = info.name,
+                file = info.file,
+                encrypted = info.encrypted,
+                wallet = wallet,
+                passphraseChars = passphrase?.takeIf { it.isNotEmpty() }?.toCharArray(),
+            )
+            replaceSessionLocked(session)
+            hasInitialized = true
+            explicitlyLockedByUser = false
+            settingsRepository.setActiveWalletFilename(info.name)
+            knownUsedHashes.clear()
+            val wallets = walletStore.listWallets()
+            _state.value = buildUnlockedStateLocked(
+                wallets = wallets,
+                session = session,
+                utxos = emptyList(),
+                history = emptyList(),
+                lastError = null,
+            )
+            info
+        }.onFailure { err ->
+            _state.update { it.copy(lastError = err.message ?: "Failed to import SIP-0003 sub-seed wallet") }
+        }
+    }
+
+    /**
+     * Derive a deterministic SIP-0003 `xslsubA...` envelope for child slot [slotIndex] (`>= 1`)
+     * from the currently unlocked primary HD wallet. Refuses sub-seed and legacy non-HD wallets.
+     */
+    suspend fun deriveSubSeedToken(slotIndex: Long): Result<String> = mutex.withLock {
+        runCatchingCancelSafe {
+            val session = requireUnlockedSessionLocked()
+            session.wallet.deriveSubSeedToken(slotIndex)
+        }
+    }
+
     /** Import an existing desktop `wallet.json` (encrypted v1 envelope or plaintext). */
     suspend fun importDesktopWalletJson(
         name: String,

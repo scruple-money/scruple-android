@@ -53,6 +53,14 @@ interface WalletStore {
         gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
     ): Pair<WalletData, WalletFileInfo>
 
+    suspend fun importWalletFromSubSeed(
+        name: String,
+        subSeedToken: String,
+        passphrase: String? = null,
+        gapLimit: Int = ScrupleConstants.DEFAULT_GAP_LIMIT,
+    ): Pair<WalletData, WalletFileInfo> =
+        throw UnsupportedOperationException("importWalletFromSubSeed not implemented")
+
     suspend fun importDesktopWalletJson(
         name: String,
         rawJson: String,
@@ -138,6 +146,21 @@ class FileWalletStore(
         ensureDir()
         val file = uniqueWalletFile(name)
         val wallet = WalletManager.fromMnemonic(mnemonic, gapLimit, sqisignBackend)
+        writeWalletFile(file, wallet, passphrase)
+        val info = WalletFileInfo(name = file.nameWithoutExtension, file = file, encrypted = !passphrase.isNullOrEmpty())
+        setActiveSession(info, wallet, passphrase)
+        return wallet to info
+    }
+
+    override suspend fun importWalletFromSubSeed(
+        name: String,
+        subSeedToken: String,
+        passphrase: String?,
+        gapLimit: Int,
+    ): Pair<WalletData, WalletFileInfo> {
+        ensureDir()
+        val file = uniqueWalletFile(name)
+        val wallet = WalletManager.fromSubSeed(subSeedToken, gapLimit, sqisignBackend)
         writeWalletFile(file, wallet, passphrase)
         val info = WalletFileInfo(name = file.nameWithoutExtension, file = file, encrypted = !passphrase.isNullOrEmpty())
         setActiveSession(info, wallet, passphrase)
