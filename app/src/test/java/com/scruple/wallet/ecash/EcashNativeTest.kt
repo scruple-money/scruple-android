@@ -289,6 +289,7 @@ class EcashNativeTest {
             assertTrue(runCatching { NativeEcashBackend.setSubSeedStatus(1, "ACTIVE", null) }.isFailure)
 
             // 2. Open isolated SIP-0003 sub-seed wallet from the exact xslsubA... token
+            val slot2Token = NativeEcashBackend.deriveSubSeedToken(2).token
             NativeEcashBackend.close()
             val subSnap = NativeEcashBackend.openOrInitSubSeed(
                 walletDir = subDir.absolutePath,
@@ -302,6 +303,28 @@ class EcashNativeTest {
             assertNotEquals(snap0.sqisignPubkeyHex, subSnap.sqisignPubkeyHex)
             // exportMnemonic refuses sub-seed wallets cleanly
             assertTrue(runCatching { NativeEcashBackend.exportMnemonic() }.isFailure)
+
+            // Re-opening existing sub-seed dir with matching token succeeds; mismatched slot or primary dir fails!
+            NativeEcashBackend.close()
+            assertTrue(
+                "Must reject opening primary mnemonic dir via openOrInitSubSeed",
+                runCatching {
+                    NativeEcashBackend.openOrInitSubSeed(primaryDir.absolutePath, "testnet", provisioned.token, null)
+                }.isFailure,
+            )
+            assertTrue(
+                "Must reject opening slot #1 dir with slot #2 token",
+                runCatching {
+                    NativeEcashBackend.openOrInitSubSeed(subDir.absolutePath, "testnet", slot2Token, "sub-pass")
+                }.isFailure,
+            )
+            val reopenedSub = NativeEcashBackend.openOrInitSubSeed(
+                walletDir = subDir.absolutePath,
+                network = "testnet",
+                subSeedToken = provisioned.token,
+                passphrase = "sub-pass",
+            )
+            assertEquals(1, reopenedSub.subseedIndex)
 
             // 3. Verify HTLC/P2PK/Preimage JNI symbols link and validate arguments cleanly
             assertTrue(

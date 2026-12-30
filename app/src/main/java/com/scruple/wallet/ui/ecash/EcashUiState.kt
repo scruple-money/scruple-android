@@ -328,6 +328,7 @@ data class EcashUiState(
     val sqisignPubkeyHex: String = "",
     val preparedAvailableCount: Int = 0,
     val preparedPendingReceiptCount: Int = 0,
+    val preparedPendingWalCount: Int = 0,
     val preparedPendingTotalGrains: Long = 0L,
     val totalUnspentGrains: Long = 0L,
     val totalPendingSendGrains: Long = 0L,
@@ -449,6 +450,7 @@ interface EcashActions {
     fun onRecoverPending() {}
     fun onOpenBackupMnemonic() {}
     fun onPrepareReceiveSecrets(fedId: String) {}
+    fun onRecoverPreparedPending(fedId: String? = null) {}
     fun onAbsorbPreparedReceipts() {}
     fun onCopyOwnSqisignPubkey(pubkeyHex: String) {}
 

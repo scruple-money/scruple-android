@@ -425,6 +425,11 @@ class MinerRepository(
         _poolRestError.value = null
     }
 
+    fun clearPoolDirectoryCache() {
+        _poolDirectory.value = null
+        _poolDirectoryError.value = null
+    }
+
     /**
      * Fetch live pool telemetry and decentralization recommendations from
      * `https://pools.scruple.money/api/v1/pools` (Mainnet).

@@ -42,6 +42,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -118,7 +120,7 @@ class EcashRepository(
     private var openWalletDir: File? = null
 
     @Volatile
-    private var lastPreparedReceiveDir: File? = null
+    private var activeLockedPreparedDir: File? = null
 
     @Volatile
     private var openWalletKey: String? = null
@@ -155,11 +157,15 @@ class EcashRepository(
 
         if (walletName.isNullOrBlank() || wallet == null) {
             closeLocked()
-            val prepStatus = loadPreparedStatusBestEffort(lastPreparedReceiveDir, network, null)
+            val lockedPrepDir = withContext(ioDispatcher) {
+                resolveLockedPreparedReceiveDir(walletName, network)
+            }
+            activeLockedPreparedDir = lockedPrepDir
+            val prepStatus = loadPreparedStatusBestEffort(lockedPrepDir, network, null)
             val next = EcashRepoState(
                 isAvailable = true,
                 isReady = false,
-                walletName = null,
+                walletName = walletName?.takeIf { it.isNotBlank() },
                 network = network,
                 preparedReceiveStatus = prepStatus,
             )
@@ -201,21 +207,29 @@ class EcashRepository(
                 }
             }
             openWalletDir = dir
-            lastPreparedReceiveDir = prepDir
+            activeLockedPreparedDir = prepDir
             openWalletKey = sessionKey
+            withContext(ioDispatcher) { recordWalletPreparedDir(walletName, dir) }
             // Best-effort absorb any seedless prepared receives claimed while wallet was locked.
+            var absorbedRes: EcashAbsorbPreparedResultDto? = null
             if (prepDir.isDirectory) {
                 runCatching {
                     val absorbed = withContext(ioDispatcher) {
                         backend.absorbPreparedReceipts(prepDir.absolutePath, network.rpcName)
                     }
+                    absorbedRes = absorbed
                     snap = absorbed.snapshot
                 }
             }
             if (snap.federations.isNotEmpty()) {
                 withContext(ioDispatcher) { markDefaultMintBootstrapped(dir) }
             }
-            val activity = withContext(ioDispatcher) { loadOrBackfillActivity(dir, snap) }
+            val loadedActivity = withContext(ioDispatcher) { loadOrBackfillActivity(dir, snap) }
+            val activity = absorbedRes?.let { absorbed ->
+                withContext(ioDispatcher) {
+                    upsertAbsorbedPreparedActivity(dir, loadedActivity, absorbed, snap)
+                }
+            } ?: loadedActivity
             val prevSelected = _state.value.selectedFederationId
             val resolvedSelected = snap.federations
                 .firstOrNull { it.federationId == prevSelected }
@@ -763,8 +777,20 @@ class EcashRepository(
     ): Result<EcashReceiveResultDto> = runBusyOperation("Refunding expired locked payment…") {
         val cleaned = normalizeEcashTokenInput(rawToken)
         require(cleaned.startsWith(EcashConstants.TOKEN_PREFIX)) { "Invalid eCash payment code" }
+        val previewMemo = runCatching { backend.decodeTokenPreview(cleaned).memo.trim() }.getOrDefault("")
         val res = withContext(ioDispatcher) { backend.receiveHtlcRefund(cleaned) }
-        applySnapshotLocked(res.snapshot, selectFedId = res.fedId, markSynced = true)
+        val memoLabel = if (previewMemo.isNotBlank()) "Refund · $previewMemo" else "Locked payment refund"
+        val record = EcashActivityRecord(
+            id = "refund_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+            kind = "RECEIVED",
+            fedId = res.fedId,
+            amountGrains = res.amountGrains,
+            feeGrains = 0L,
+            memo = memoLabel,
+            timestampEpochMs = clockEpochMs(),
+        )
+        val updatedActivity = withContext(ioDispatcher) { appendAndSaveActivity(record) }
+        applySnapshotLocked(res.snapshot, selectFedId = res.fedId, activityOverride = updatedActivity, markSynced = true)
         res
     }
 
@@ -795,9 +821,10 @@ class EcashRepository(
         val net = _state.value.network
         val status = withContext(ioDispatcher) {
             prepDir.mkdirs()
+            _state.value.walletName?.takeIf { it.isNotBlank() }?.let { recordWalletPreparedDir(it, dir) }
             backend.prepareReceiveSecrets(fedIdHex, targetCount, prepDir.absolutePath, net.rpcName)
         }
-        lastPreparedReceiveDir = prepDir
+        activeLockedPreparedDir = prepDir
         _state.update { it.copy(preparedReceiveStatus = status) }
         status
     }
@@ -805,9 +832,12 @@ class EcashRepository(
     suspend fun refreshPreparedReceiveStatus(
         fedIdHex: String? = _state.value.selectedFederationId,
     ): Result<EcashPreparedReceiveStatusDto> = mutex.withLock {
-        val dir = openWalletDir?.let(::resolvePreparedReceiveDir) ?: lastPreparedReceiveDir
-            ?: return@withLock Result.success(EcashPreparedReceiveStatusDto(network = _state.value.network.rpcName))
-        val net = _state.value.network
+        val cur = _state.value
+        val dir = openWalletDir?.let(::resolvePreparedReceiveDir)
+            ?: activeLockedPreparedDir
+            ?: withContext(ioDispatcher) { resolveLockedPreparedReceiveDir(cur.walletName, cur.network) }
+            ?: return@withLock Result.success(EcashPreparedReceiveStatusDto(network = cur.network.rpcName))
+        val net = cur.network
         runCatchingCancelSafe {
             val status = loadPreparedStatusBestEffort(dir, net, fedIdHex)
             _state.update { it.copy(preparedReceiveStatus = status) }
@@ -825,23 +855,89 @@ class EcashRepository(
         if (!backend.isAvailable) {
             return@withLock Result.failure(IllegalStateException("Native eCash engine is unavailable"))
         }
-        val prepDir = openWalletDir?.let(::resolvePreparedReceiveDir) ?: lastPreparedReceiveDir
+        val cur = _state.value
+        val prepDir = openWalletDir?.let(::resolvePreparedReceiveDir)
+            ?: activeLockedPreparedDir
+            ?: withContext(ioDispatcher) { resolveLockedPreparedReceiveDir(cur.walletName, cur.network) }
             ?: return@withLock Result.failure(
                 IllegalStateException("Unlock your wallet once and prepare seedless receive secrets first"),
             )
-        val net = _state.value.network
+        activeLockedPreparedDir = prepDir
+        val net = cur.network
         val cleaned = normalizeEcashTokenInput(rawToken)
         if (!cleaned.startsWith(EcashConstants.TOKEN_PREFIX)) {
             return@withLock Result.failure(IllegalArgumentException("Invalid eCash payment code"))
         }
+        val previewMemo = runCatching { backend.decodeTokenPreview(cleaned).memo.trim() }.getOrDefault("")
         _state.update { it.copy(isBusy = true, busyMessage = "Claiming bearer eCash (seedless)…", lastError = null) }
         val res = runCatchingCancelSafe {
             val received = withContext(ioDispatcher) {
                 backend.receivePrepared(prepDir.absolutePath, net.rpcName, cleaned)
             }
-            val updatedStatus = loadPreparedStatusBestEffort(prepDir, net, received.fedId)
-            _state.update { it.copy(preparedReceiveStatus = updatedStatus, lastError = null) }
+            val walletNetDir = prepDir.parentFile
+            val memoLabel = previewMemo.ifBlank { "Seedless receive (locked)" }
+            val record = EcashActivityRecord(
+                id = "prep_${received.receiptId}",
+                kind = "RECEIVED",
+                fedId = received.fedId,
+                amountGrains = received.amountGrains,
+                feeGrains = 0L,
+                memo = memoLabel,
+                timestampEpochMs = clockEpochMs(),
+            )
+            val updatedActivity = if (walletNetDir != null) {
+                withContext(ioDispatcher) { upsertActivityToDir(walletNetDir, listOf(record)) }
+            } else {
+                _state.value.activityHistory
+            }
+            val statusFed = if (openWalletDir != null) _state.value.selectedFederationId else null
+            val updatedStatus = loadPreparedStatusBestEffort(prepDir, net, statusFed)
+            _state.update {
+                it.copy(
+                    preparedReceiveStatus = updatedStatus,
+                    activityHistory = updatedActivity,
+                    lastError = null,
+                )
+            }
             received
+        }
+        _state.update {
+            it.copy(
+                isBusy = false,
+                busyMessage = null,
+                lastError = res.exceptionOrNull()?.message,
+            )
+        }
+        res
+    }
+
+    /**
+     * Recover any interrupted pre-swap WAL entries (`pending_wal_count > 0`) in the SIP-0002 §3.6
+     * Prepared Receive Store. Works both while the wallet is locked and while unlocked.
+     */
+    suspend fun recoverPreparedPending(
+        fedIdHex: String? = if (_state.value.isReady) _state.value.selectedFederationId else null,
+    ): Result<EcashPreparedReceiveStatusDto> = mutex.withLock {
+        if (!backend.isAvailable) {
+            return@withLock Result.failure(IllegalStateException("Native eCash engine is unavailable"))
+        }
+        val cur = _state.value
+        val prepDir = openWalletDir?.let(::resolvePreparedReceiveDir)
+            ?: activeLockedPreparedDir
+            ?: withContext(ioDispatcher) { resolveLockedPreparedReceiveDir(cur.walletName, cur.network) }
+            ?: return@withLock Result.success(EcashPreparedReceiveStatusDto(network = cur.network.rpcName))
+        if (!prepDir.isDirectory) {
+            return@withLock Result.success(EcashPreparedReceiveStatusDto(network = cur.network.rpcName))
+        }
+        activeLockedPreparedDir = prepDir
+        val net = cur.network
+        _state.update { it.copy(isBusy = true, busyMessage = "Recovering pending seedless receives…", lastError = null) }
+        val res = runCatchingCancelSafe {
+            val status = withContext(ioDispatcher) {
+                backend.recoverPreparedPending(prepDir.absolutePath, net.rpcName, fedIdHex)
+            }
+            _state.update { it.copy(preparedReceiveStatus = status, lastError = null) }
+            status
         }
         _state.update {
             it.copy(
@@ -862,9 +958,12 @@ class EcashRepository(
                 prepDir.mkdirs()
                 backend.absorbPreparedReceipts(prepDir.absolutePath, net.rpcName)
             }
+            val updatedActivity = withContext(ioDispatcher) {
+                upsertAbsorbedPreparedActivity(dir, _state.value.activityHistory, res, res.snapshot)
+            }
             val updatedStatus = loadPreparedStatusBestEffort(prepDir, net, _state.value.selectedFederationId)
             _state.update { it.copy(preparedReceiveStatus = updatedStatus) }
-            applySnapshotLocked(res.snapshot, markSynced = true)
+            applySnapshotLocked(res.snapshot, activityOverride = updatedActivity, markSynced = true)
             res
         }
 
@@ -953,6 +1052,73 @@ class EcashRepository(
         openWalletDir?.let { dir ->
             saveActivityFile(activityFile(dir), updated)
         }
+        return updated
+    }
+
+    private fun upsertActivityToDir(
+        walletNetDir: File,
+        newRecords: List<EcashActivityRecord>,
+    ): List<EcashActivityRecord> {
+        val file = activityFile(walletNetDir)
+        val existing = if (file.isFile) {
+            runCatching {
+                activityJson.decodeFromString<List<EcashActivityRecord>>(file.readText(Charsets.UTF_8))
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val existingIds = existing.mapTo(HashSet()) { it.id }
+        val toPrepend = newRecords.filter { it.id !in existingIds }
+        if (toPrepend.isEmpty()) return existing
+        val updated = toPrepend + existing
+        saveActivityFile(file, updated)
+        return updated
+    }
+
+    private fun upsertAbsorbedPreparedActivity(
+        walletNetDir: File,
+        baseActivity: List<EcashActivityRecord>,
+        absorbed: EcashAbsorbPreparedResultDto,
+        snap: EcashSnapshotDto,
+    ): List<EcashActivityRecord> {
+        if (absorbed.importedCount <= 0 && absorbed.importedReceipts.isEmpty()) return baseActivity
+        val now = clockEpochMs()
+        val records = if (absorbed.importedReceipts.isNotEmpty()) {
+            absorbed.importedReceipts.map { rec ->
+                EcashActivityRecord(
+                    id = "prep_${rec.receiptId}",
+                    kind = "RECEIVED",
+                    fedId = rec.fedId,
+                    amountGrains = rec.amountGrains,
+                    feeGrains = 0L,
+                    memo = "Seedless receive (imported)",
+                    timestampEpochMs = now,
+                )
+            }
+        } else if (absorbed.totalImportedGrains > 0L) {
+            val fallbackFed = _state.value.selectedFederationId
+                ?: snap.federations.firstOrNull()?.federationId
+                ?: ""
+            listOf(
+                EcashActivityRecord(
+                    id = "prep_batch_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                    kind = "RECEIVED",
+                    fedId = fallbackFed,
+                    amountGrains = absorbed.totalImportedGrains,
+                    feeGrains = 0L,
+                    memo = "Seedless receive (imported)",
+                    timestampEpochMs = now,
+                ),
+            )
+        } else {
+            emptyList()
+        }
+        if (records.isEmpty()) return baseActivity
+        val existingIds = baseActivity.mapTo(HashSet()) { it.id }
+        val toPrepend = records.filter { it.id !in existingIds }
+        if (toPrepend.isEmpty()) return baseActivity
+        val updated = toPrepend + baseActivity
+        saveActivityFile(activityFile(walletNetDir), updated)
         return updated
     }
 
@@ -1073,13 +1239,46 @@ class EcashRepository(
             withContext(ioDispatcher) { backend.close() }
         }
         openWalletDir = null
-        lastPreparedReceiveDir = null
+        activeLockedPreparedDir = null
         openWalletKey = null
         _state.update { it.copy(isReady = false) }
     }
 
+    internal fun updatePreparedIndexForRename(
+        oldWalletName: String,
+        newWalletName: String,
+        newEcashDirName: String?,
+    ) {
+        if (oldWalletName == newWalletName && newEcashDirName == null) return
+        val current = readPreparedIndex().toMutableMap()
+        val prevDir = current.remove(oldWalletName)
+        val resolved = newEcashDirName ?: prevDir
+        if (!resolved.isNullOrBlank()) {
+            current[newWalletName] = resolved
+        }
+        writePreparedIndex(current)
+    }
+
+    internal suspend fun forgetWalletPreparedIndex(walletName: String) = mutex.withLock {
+        withContext(ioDispatcher) {
+            val current = readPreparedIndex().toMutableMap()
+            if (current.remove(walletName) != null) {
+                writePreparedIndex(current)
+            }
+        }
+        if (_state.value.walletName == walletName && !_state.value.isReady) {
+            activeLockedPreparedDir = null
+            _state.update {
+                it.copy(
+                    walletName = null,
+                    preparedReceiveStatus = EcashPreparedReceiveStatusDto(network = it.network.rpcName),
+                )
+            }
+        }
+    }
+
     internal fun renameDirectory(name: String): File {
-        require(name == File(name).name && name.matches(Regex("[A-Za-z0-9._-]+_[0-9a-f]{12}"))) {
+        require(name == File(name).name && name.matches(ECASH_DIR_NAME_REGEX)) {
             "Invalid eCash directory name"
         }
         return File(ecashBaseDir, name)
@@ -1098,6 +1297,80 @@ class EcashRepository(
 
     private fun resolvePreparedReceiveDir(walletNetDir: File): File =
         File(walletNetDir, PREPARED_RECEIVE_DIR_NAME)
+
+    private fun preparedIndexFile(): File = File(ecashBaseDir, PREPARED_INDEX_FILE_NAME)
+
+    private fun readPreparedIndex(): Map<String, String> {
+        val f = preparedIndexFile()
+        if (!f.isFile) return emptyMap()
+        return runCatching {
+            activityJson.decodeFromString(
+                MapSerializer(String.serializer(), String.serializer()),
+                f.readText(Charsets.UTF_8),
+            )
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun writePreparedIndex(index: Map<String, String>) {
+        runCatching {
+            val f = preparedIndexFile()
+            if (index.isEmpty()) {
+                f.delete()
+                return
+            }
+            ecashBaseDir.mkdirs()
+            val encoded = activityJson.encodeToString(
+                MapSerializer(String.serializer(), String.serializer()),
+                index,
+            )
+            val tmp = File(ecashBaseDir, "${f.name}.tmp")
+            tmp.writeText(encoded, Charsets.UTF_8)
+            tmp.setReadable(false, false)
+            tmp.setReadable(true, true)
+            tmp.setWritable(false, false)
+            tmp.setWritable(true, true)
+            if (!tmp.renameTo(f)) {
+                f.writeText(encoded, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun recordWalletPreparedDir(walletName: String, walletNetDir: File) {
+        val dirName = walletNetDir.parentFile?.name ?: return
+        if (!dirName.matches(ECASH_DIR_NAME_REGEX)) return
+        val current = readPreparedIndex().toMutableMap()
+        if (current[walletName] == dirName) return
+        current[walletName] = dirName
+        writePreparedIndex(current)
+    }
+
+    private fun resolveLockedPreparedReceiveDir(walletName: String?, network: Network): File? {
+        if (walletName.isNullOrBlank()) return null
+        val indexedDirName = readPreparedIndex()[walletName]
+        if (!indexedDirName.isNullOrBlank() && indexedDirName.matches(ECASH_DIR_NAME_REGEX)) {
+            val walletRoot = File(ecashBaseDir, indexedDirName)
+            if (walletRoot.isDirectory && !Files.isSymbolicLink(walletRoot.toPath())) {
+                val prepDir = File(File(walletRoot, network.rpcName), PREPARED_RECEIVE_DIR_NAME)
+                if (prepDir.isDirectory && !Files.isSymbolicLink(prepDir.toPath())) {
+                    return prepDir
+                }
+            }
+        }
+        // Fallback for upgrades prior to `.prepared_index.json`: only resolve if there is a unique
+        // `<safeName>_<12hex>` companion directory containing a prepared store for `network`.
+        val safeName = walletName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "wallet" }
+        val prefix = "${safeName}_"
+        val matches = ecashBaseDir.listFiles().orEmpty().mapNotNull { candidate ->
+            if (!candidate.isDirectory || Files.isSymbolicLink(candidate.toPath())) return@mapNotNull null
+            if (!candidate.name.startsWith(prefix) || !candidate.name.matches(ECASH_DIR_NAME_REGEX)) {
+                return@mapNotNull null
+            }
+            val prepDir = File(File(candidate, network.rpcName), PREPARED_RECEIVE_DIR_NAME)
+            if (prepDir.isDirectory && !Files.isSymbolicLink(prepDir.toPath())) prepDir else null
+        }
+        return matches.singleOrNull()
+    }
 
     private suspend fun loadPreparedStatusBestEffort(
         prepDir: File?,
@@ -1130,6 +1403,8 @@ class EcashRepository(
         private const val ACTIVITY_FILE_NAME = "activity.json"
         private const val DEFAULT_MINT_MARKER_FILE_NAME = "default_mint.marker"
         private const val PREPARED_RECEIVE_DIR_NAME = "prepared_receive"
+        private const val PREPARED_INDEX_FILE_NAME = ".prepared_index.json"
+        private val ECASH_DIR_NAME_REGEX = Regex("[A-Za-z0-9._-]+_[0-9a-f]{12}")
         const val DEFAULT_PREPARED_RECEIVE_TARGET = 8
 
         fun defaultMintUrlFor(network: Network): String? = when (network) {

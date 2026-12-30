@@ -468,7 +468,7 @@ class MainViewModel(
                     val repoState = container.walletRepository.state.value
                     val passphrase = container.walletRepository.currentSessionPassphraseOrNull()
                     val synced = container.ecashRepository.syncWithWalletSession(
-                        walletName = if (repoState.isUnlocked) repoState.activeWalletName else null,
+                        walletName = repoState.activeWalletName,
                         wallet = if (repoState.isUnlocked) repoState.activeWallet else null,
                         passphrase = if (repoState.isUnlocked) passphrase else null,
                         network = repoState.activeNetwork,
@@ -1329,6 +1329,13 @@ class MainViewModel(
                 return
             }
             if (wallet.isEncrypted) {
+                if (!container.walletRepository.state.value.isUnlocked &&
+                    container.walletRepository.state.value.activeWalletName != wallet.name
+                ) {
+                    viewModelScope.launch(ioDispatcher) {
+                        container.walletRepository.selectLockedWallet(wallet.name)
+                    }
+                }
                 _walletLocal.update {
                     it.copy(
                         activeSheet = WalletSheetMode.UNLOCK,
@@ -2184,6 +2191,9 @@ class MainViewModel(
 
         override fun onOpenFederationDetail(fedId: String) {
             container.ecashRepository.selectFederation(fedId)
+            viewModelScope.launch {
+                container.ecashRepository.refreshPreparedReceiveStatus(fedId)
+            }
             val fed = container.ecashRepository.state.value.snapshot.federations
                 .firstOrNull { it.federationId == fedId }
             val capXsl = fed?.softBalanceCapGrains?.let {
@@ -3514,6 +3524,75 @@ class MainViewModel(
             }
         }
 
+        override fun onRecoverPreparedPending(fedId: String?) {
+            val unlocked = container.ecashRepository.state.value.isReady
+            if (unlocked) {
+                _ecashLocal.update {
+                    it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null))
+                }
+            }
+            viewModelScope.launch {
+                container.ecashRepository.recoverPreparedPending(fedId).fold(
+                    onSuccess = { status ->
+                        if (unlocked && status.pendingReceiptCount > 0) {
+                            container.ecashRepository.absorbPreparedReceipts().fold(
+                                onSuccess = { absorbed ->
+                                    val msg = if (absorbed.importedCount > 0) {
+                                        "Recovered & imported ${absorbed.importedCount} seedless receipt(s) (+℈${ScrupleConstants.formatXsl(absorbed.totalImportedGrains, true)} XSL)"
+                                    } else {
+                                        "Prepared receive recovery complete (${status.pendingWalCount} pending swap(s))"
+                                    }
+                                    _ecashLocal.update {
+                                        it.copy(
+                                            fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                            bannerMessage = msg,
+                                            bannerIsError = false,
+                                        )
+                                    }
+                                    postToast(msg)
+                                },
+                                onFailure = { err ->
+                                    val msg = err.message ?: "Recovered pending swap, but couldn't import receipts"
+                                    _ecashLocal.update {
+                                        it.copy(fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = msg))
+                                    }
+                                    postToast(msg)
+                                },
+                            )
+                        } else {
+                            val msg = when {
+                                status.pendingReceiptCount > 0 ->
+                                    "Recovered ${status.pendingReceiptCount} seedless receipt(s) — unlock wallet to import"
+                                status.pendingWalCount == 0 ->
+                                    "Pending seedless swap recovery complete"
+                                else ->
+                                    "${status.pendingWalCount} pending swap(s) still awaiting mint confirmation"
+                            }
+                            if (unlocked) {
+                                _ecashLocal.update {
+                                    it.copy(
+                                        fedDetail = it.fedDetail.copy(isWorking = false, statusMessage = msg),
+                                        bannerMessage = msg,
+                                        bannerIsError = false,
+                                    )
+                                }
+                            }
+                            postToast(msg)
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Couldn't recover pending seedless swap"
+                        if (unlocked) {
+                            _ecashLocal.update {
+                                it.copy(fedDetail = it.fedDetail.copy(isWorking = false, errorMessage = msg))
+                            }
+                        }
+                        postToast(msg)
+                    },
+                )
+            }
+        }
+
         override fun onAbsorbPreparedReceipts() {
             _ecashLocal.update {
                 it.copy(fedDetail = it.fedDetail.copy(isWorking = true, errorMessage = null, statusMessage = null))
@@ -3560,6 +3639,12 @@ class MainViewModel(
     }
 
     private suspend fun runRecoverPending(userInitiated: Boolean) {
+        if (container.ecashRepository.state.value.preparedReceiveStatus.pendingWalCount > 0) {
+            container.ecashRepository.recoverPreparedPending()
+            if (container.ecashRepository.state.value.preparedReceiveStatus.pendingReceiptCount > 0) {
+                container.ecashRepository.absorbPreparedReceipts()
+            }
+        }
         container.ecashRepository.recoverPending().fold(
             onSuccess = { res ->
                 val summary = formatRecoverySummaryMessage(res)
@@ -5702,16 +5787,22 @@ class MainViewModel(
             _openUrlEvents.tryEmit(PoolProtocol.POOLS_DIRECTORY_URL)
         },
         onRefreshPoolDirectory = {
-            viewModelScope.launch(ioDispatcher) {
-                container.minerRepository.refreshPoolDirectory(
-                    container.walletRepository.state.value.activeNetwork,
-                ).onFailure { err ->
-                    postToast(err.message ?: "Failed to refresh pool directory")
+            val activeNet = container.walletRepository.state.value.activeNetwork
+            if (activeNet != Network.MAINNET) {
+                postToast("Live pool directory is available on Mainnet only")
+            } else {
+                viewModelScope.launch(ioDispatcher) {
+                    container.minerRepository.refreshPoolDirectory(activeNet).onFailure { err ->
+                        postToast(err.message ?: "Failed to refresh pool directory")
+                    }
                 }
             }
         },
         onPickDecentralizedPool = {
-            if (!container.minerRepository.isActive) {
+            val activeNet = container.walletRepository.state.value.activeNetwork
+            if (activeNet != Network.MAINNET) {
+                postToast("Live pool directory is available on Mainnet only")
+            } else if (!container.minerRepository.isActive) {
                 viewModelScope.launch(ioDispatcher) {
                     container.minerRepository.pickAndSelectDecentralizedPool().fold(
                         onSuccess = { saved ->
@@ -5725,7 +5816,10 @@ class MainViewModel(
             }
         },
         onSyncRecommendedPools = {
-            if (!container.minerRepository.isActive) {
+            val activeNet = container.walletRepository.state.value.activeNetwork
+            if (activeNet != Network.MAINNET) {
+                postToast("Live pool directory is available on Mainnet only")
+            } else if (!container.minerRepository.isActive) {
                 viewModelScope.launch(ioDispatcher) {
                     container.minerRepository.syncRecommendedDirectoryPools().fold(
                         onSuccess = { added ->
@@ -5745,7 +5839,9 @@ class MainViewModel(
             _poolLocal.update { it.copy(directoryFilterUnder25Only = under25Only) }
         },
         onUseDirectoryPool = { entryId ->
-            if (!container.minerRepository.isActive) {
+            if (container.walletRepository.state.value.activeNetwork == Network.MAINNET &&
+                !container.minerRepository.isActive
+            ) {
                 val entry = container.minerRepository.poolDirectory.value?.pools
                     ?.firstOrNull { it.id == entryId }
                 if (entry != null) {
@@ -5759,7 +5855,9 @@ class MainViewModel(
             }
         },
         onSaveDirectoryPool = { entryId ->
-            if (!container.minerRepository.isActive) {
+            if (container.walletRepository.state.value.activeNetwork == Network.MAINNET &&
+                !container.minerRepository.isActive
+            ) {
                 val entry = container.minerRepository.poolDirectory.value?.pools
                     ?.firstOrNull { it.id == entryId }
                 if (entry != null) {
@@ -5998,6 +6096,9 @@ class MainViewModel(
                 lastSyncedTipHeight = -1L
                 vaultUtxosCache.clear()
                 vaultBalancesCache.value = emptyMap()
+            }
+            if (network != Network.MAINNET) {
+                container.minerRepository.clearPoolDirectoryCache()
             }
 
             withContext(ioDispatcher) {
@@ -6497,6 +6598,11 @@ class MainViewModel(
             } else {
                 0
             }
+            val resolvedSubSeedIdx = if (isActive && activeWalletData != null) {
+                activeWalletData.subseedIndex?.toInt()
+            } else {
+                fileInfo.subseedIndex
+            }
             WalletSummaryUi(
                 id = fileInfo.name,
                 name = fileInfo.name,
@@ -6505,8 +6611,8 @@ class MainViewModel(
                 isActive = isActive,
                 receiveKeyCount = recvCount,
                 changeKeyCount = chgCount,
-                isSubSeed = isActive && activeWalletData?.isSubSeed == true,
-                subseedIndex = if (isActive) activeWalletData?.subseedIndex?.toInt() else null,
+                isSubSeed = resolvedSubSeedIdx != null,
+                subseedIndex = resolvedSubSeedIdx,
             )
         }
         val activeSummary = if (repo.isUnlocked) wallets.firstOrNull { it.isActive } else null
@@ -6959,6 +7065,7 @@ class MainViewModel(
             sqisignPubkeyHex = snap.sqisignPubkeyHex,
             preparedAvailableCount = repo.preparedReceiveStatus.availableSecretCount,
             preparedPendingReceiptCount = repo.preparedReceiveStatus.pendingReceiptCount,
+            preparedPendingWalCount = repo.preparedReceiveStatus.pendingWalCount,
             preparedPendingTotalGrains = repo.preparedReceiveStatus.pendingReceiptsTotalGrains,
             totalUnspentGrains = snap.totalUnspentGrains,
             totalPendingSendGrains = snap.totalPendingSendGrains,

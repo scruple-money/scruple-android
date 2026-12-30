@@ -1,5 +1,5 @@
 use std::panic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JClass, JString};
@@ -8,9 +8,9 @@ use jni::JNIEnv;
 use serde::Serialize;
 
 use scruple_cash_core::{
-    CustodyMode, FederationStatus, Hash32, LockDescriptor, MeltQuote, MeltSpeed, MeltState,
-    MintQuote, MintQuoteState, Network, P2pkLock, TokenV1, BEARER_LOCK_HASH, LOCK_TAG_HTLC,
-    LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, PK_LEN,
+    decode_sub_seed_token, CustodyMode, FederationStatus, Hash32, LockDescriptor, MeltQuote,
+    MeltSpeed, MeltState, MintQuote, MintQuoteState, Network, P2pkLock, SubSeedV1, TokenV1,
+    BEARER_LOCK_HASH, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK, PK_LEN,
 };
 use scruple_cash_wallet::{
     FederationBalance, HtlcPreimageStatus, MeltSubmission, PreparedReceiveStore,
@@ -564,10 +564,18 @@ struct PreparedReceiveResultDto {
 }
 
 #[derive(Serialize)]
+struct ImportedPreparedReceiptDto {
+    receipt_id: String,
+    fed_id: String,
+    amount_grains: u64,
+}
+
+#[derive(Serialize)]
 struct AbsorbPreparedResultDto {
     imported_count: usize,
     total_imported_grains: u64,
     acknowledged_count: usize,
+    imported_receipts: Vec<ImportedPreparedReceiptDto>,
     snapshot: EcashSnapshotDto,
 }
 
@@ -1874,13 +1882,36 @@ fn htlc_preimage_status_to_dto(status: HtlcPreimageStatus) -> HtlcPreimageStatus
     }
 }
 
+fn aggregate_available_secret_count(store: &PreparedReceiveStore, dir: &Path) -> usize {
+    let path = dir.join("prepared_receive.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return 0;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return 0;
+    };
+    let feds_val = val
+        .get("data")
+        .and_then(|d| d.get("federations"))
+        .or_else(|| val.get("federations"));
+    let Some(feds) = feds_val.and_then(|v| v.as_object()) else {
+        return 0;
+    };
+    feds.keys()
+        .filter_map(|hex_id| parse_hash32(hex_id).ok())
+        .map(|fid| store.available_secret_count(&fid, None))
+        .sum()
+}
+
 fn build_prepared_status(
     store: &PreparedReceiveStore,
+    dir: &Path,
     fed_id_opt: Option<Hash32>,
 ) -> PreparedReceiveStatusDto {
-    let available = fed_id_opt
-        .map(|fid| store.available_secret_count(&fid, None))
-        .unwrap_or(0);
+    let available = match fed_id_opt {
+        Some(fid) => store.available_secret_count(&fid, None),
+        None => aggregate_available_secret_count(store, dir),
+    };
     let pending = store.pending_receipts();
     let total_grains = pending
         .iter()
@@ -1892,6 +1923,38 @@ fn build_prepared_status(
         pending_wal_count: store.pending_receive_keys().len(),
         pending_receipts_total_grains: total_grains,
     }
+}
+
+fn verify_opened_sub_seed(wallet: &Wallet, expected: &SubSeedV1) -> Result<(), String> {
+    if !wallet.is_sub_seed() {
+        return Err(
+            "existing eCash wallet directory is a primary mnemonic wallet, not a SIP-0003 sub-seed wallet"
+                .to_string(),
+        );
+    }
+    if wallet.subseed_index() != Some(expected.subseed_index) {
+        return Err(format!(
+            "existing SIP-0003 sub-seed wallet slot mismatch (expected slot #{}, found {:?})",
+            expected.subseed_index,
+            wallet.subseed_index()
+        ));
+    }
+    let actual_root = wallet
+        .data()
+        .resolve_root_seed()
+        .map_err(|e| format_wallet_error(&e))?;
+    // Constant-time equality over the 64-byte root seed without ever exposing bytes in errors.
+    let mut diff = 0u8;
+    for (&a, &b) in actual_root.iter().zip(expected.sub_seed.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(
+            "existing SIP-0003 sub-seed wallet does not match the provided sub-seed token"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 #[no_mangle]
@@ -1917,6 +1980,9 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeOpenOrIni
 
         let net = parse_network(&net_str)?;
         let dir = PathBuf::from(&dir_str);
+        let trimmed_token = token_str.trim();
+        let decoded = decode_sub_seed_token(trimmed_token)
+            .map_err(|e| format!("invalid SIP-0003 sub-seed token: {e}"))?;
 
         let mut guard = ACTIVE_ECASH
             .lock()
@@ -1924,15 +1990,18 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeOpenOrIni
 
         if let Some(existing) = guard.as_ref() {
             if existing.wallet_dir == dir && existing.network == net {
+                verify_opened_sub_seed(&existing.wallet, &decoded)?;
                 return Ok(build_snapshot(&existing.wallet));
             }
         }
 
         let store = WalletStore::new(&dir, pass_opt.clone());
         let wallet = if store.exists() {
-            Wallet::open(&dir, net, pass_opt).map_err(|e| format_wallet_error(&e))?
+            let opened = Wallet::open(&dir, net, pass_opt).map_err(|e| format_wallet_error(&e))?;
+            verify_opened_sub_seed(&opened, &decoded)?;
+            opened
         } else {
-            Wallet::from_sub_seed(&dir, net, token_str.trim(), pass_opt, cap_opt)
+            Wallet::from_sub_seed(&dir, net, trimmed_token, pass_opt, cap_opt)
                 .map_err(|e| format_wallet_error(&e))?
         };
 
@@ -2383,7 +2452,7 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativePrepareRe
         store
             .store_bundle(bundle)
             .map_err(|e| format_wallet_error(&e))?;
-        Ok(build_prepared_status(&store, Some(fed_id)))
+        Ok(build_prepared_status(&store, Path::new(&dir_str), Some(fed_id)))
     }));
 
     match result {
@@ -2414,7 +2483,7 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeGetPrepar
         };
         let store = PreparedReceiveStore::open_or_create(&dir_str, net, None)
             .map_err(|e| format_wallet_error(&e))?;
-        Ok(build_prepared_status(&store, fed_id_opt))
+        Ok(build_prepared_status(&store, Path::new(&dir_str), fed_id_opt))
     }));
 
     match result {
@@ -2491,7 +2560,7 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeRecoverPr
         let _summary = rt
             .block_on(store.recover_pending())
             .map_err(|e| format_wallet_error(&e))?;
-        Ok(build_prepared_status(&store, fed_id_opt))
+        Ok(build_prepared_status(&store, Path::new(&dir_str), fed_id_opt))
     }));
 
     match result {
@@ -2527,25 +2596,32 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeAbsorbPre
                 imported_count: 0,
                 total_imported_grains: 0,
                 acknowledged_count: 0,
+                imported_receipts: Vec::new(),
                 snapshot: snap,
             });
         }
 
-        let (imported_count, total_imported_grains, ack_ids, snap) = with_active_wallet(|w| {
+        let (imported_count, total_imported_grains, ack_ids, imported_receipts, snap) = with_active_wallet(|w| {
             let imported = rt
                 .block_on(w.import_prepared_receives(&receipts))
                 .map_err(|e| format_wallet_error(&e))?;
             let mut newly_imported = 0usize;
             let mut grains = 0u64;
             let mut ids = Vec::with_capacity(receipts.len());
+            let mut rec_dtos = Vec::new();
             for (receipt, (note, inserted)) in receipts.iter().zip(imported.into_iter()) {
                 ids.push(receipt.id.clone());
                 if inserted {
                     newly_imported += 1;
                     grains = grains.saturating_add(note.amount);
+                    rec_dtos.push(ImportedPreparedReceiptDto {
+                        receipt_id: receipt.id.clone(),
+                        fed_id: hex::encode(note.fed_id),
+                        amount_grains: note.amount,
+                    });
                 }
             }
-            Ok((newly_imported, grains, ids, build_snapshot(w)))
+            Ok((newly_imported, grains, ids, rec_dtos, build_snapshot(w)))
         })?;
 
         let acknowledged_count = store
@@ -2556,6 +2632,7 @@ pub extern "system" fn Java_com_scruple_wallet_ecash_EcashNative_nativeAbsorbPre
             imported_count,
             total_imported_grains,
             acknowledged_count,
+            imported_receipts,
             snapshot: snap,
         })
     }));
@@ -3384,10 +3461,55 @@ mod tests {
         let added = store.store_bundle(bundle).unwrap();
         assert_eq!(added, 6);
 
-        let status = build_prepared_status(&store, Some(real_fed_id));
+        let status = build_prepared_status(&store, &prep_dir, Some(real_fed_id));
         assert_eq!(status.available_secret_count, 6);
         assert_eq!(status.pending_receipt_count, 0);
         assert_eq!(status.pending_wal_count, 0);
+
+        // Locked status query (fed_id_opt = None) MUST aggregate across all federations in store!
+        let locked_status = build_prepared_status(&store, &prep_dir, None);
+        assert_eq!(locked_status.available_secret_count, 6);
+        assert_eq!(locked_status.pending_receipt_count, 0);
+        assert_eq!(locked_status.pending_wal_count, 0);
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn verify_opened_sub_seed_rejects_primary_wrong_index_and_wrong_seed() {
+        let unique = format!(
+            "scruple-ecash-subseed-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root_dir = std::env::temp_dir().join(&unique);
+        let primary_a_dir = root_dir.join("primary_a");
+        let primary_b_dir = root_dir.join("primary_b");
+        let sub_a1_dir = root_dir.join("sub_a1");
+
+        let (mut primary_a, _) = Wallet::init(&primary_a_dir, Network::Testnet, None, None).unwrap();
+        let (mut primary_b, _) = Wallet::init(&primary_b_dir, Network::Testnet, None, None).unwrap();
+        let token_a1 = primary_a.derive_sub_seed_token(1).unwrap();
+        let token_a2 = primary_a.derive_sub_seed_token(2).unwrap();
+        let token_b1 = primary_b.derive_sub_seed_token(1).unwrap();
+
+        let dec_a1 = decode_sub_seed_token(&token_a1).unwrap();
+        let dec_a2 = decode_sub_seed_token(&token_a2).unwrap();
+        let dec_b1 = decode_sub_seed_token(&token_b1).unwrap();
+
+        let sub_a1 = Wallet::from_sub_seed(&sub_a1_dir, Network::Testnet, &token_a1, None, None).unwrap();
+
+        // Matching sub-seed succeeds
+        assert!(verify_opened_sub_seed(&sub_a1, &dec_a1).is_ok());
+        // Opening a primary mnemonic wallet dir as sub-seed fails
+        assert!(verify_opened_sub_seed(&primary_a, &dec_a1).is_err());
+        // Opening slot #1 with slot #2 token fails
+        assert!(verify_opened_sub_seed(&sub_a1, &dec_a2).is_err());
+        // Opening wallet A slot #1 with wallet B slot #1 token fails
+        assert!(verify_opened_sub_seed(&sub_a1, &dec_b1).is_err());
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }

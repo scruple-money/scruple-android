@@ -234,12 +234,6 @@ class SettingsRepository(
         }
     }
 
-    suspend fun markPoolDirectoryPrepopulated() {
-        dataStore.edit { prefs ->
-            prefs[KEY_POOL_DIRECTORY_PREPOPULATED] = true
-        }
-    }
-
     suspend fun setActivePoolId(poolId: String?) {
         dataStore.edit { prefs ->
             if (poolId.isNullOrBlank()) {

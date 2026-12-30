@@ -19,6 +19,7 @@ import com.scruple.wallet.ecash.EcashBackend
 import com.scruple.wallet.ecash.EcashFederationDto
 import com.scruple.wallet.ecash.EcashHtlcHashAlg
 import com.scruple.wallet.ecash.EcashHtlcPreimageStatusDto
+import com.scruple.wallet.ecash.EcashImportedPreparedReceiptDto
 import com.scruple.wallet.ecash.EcashJoinResultDto
 import com.scruple.wallet.ecash.EcashMeltPollResultDto
 import com.scruple.wallet.ecash.EcashMeltSpeed
@@ -40,6 +41,7 @@ import com.scruple.wallet.ecash.EcashSnapshotDto
 import com.scruple.wallet.ecash.EcashSyncFederationResultDto
 import com.scruple.wallet.ecash.EcashTokenPreviewDto
 import com.scruple.wallet.miner.MinerController
+import com.scruple.wallet.miner.pool.MiningTargetMode
 import com.scruple.wallet.miner.pool.PoolDirectoryApi
 import com.scruple.wallet.miner.pool.PoolDirectoryDecentralizationScore
 import com.scruple.wallet.miner.pool.PoolDirectoryEntry
@@ -48,6 +50,9 @@ import com.scruple.wallet.miner.pool.PoolDirectorySnapshot
 import com.scruple.wallet.miner.pow.RandomXHasher
 import com.scruple.wallet.network.node.NodeManager
 import com.scruple.wallet.network.rpc.ScrupleRpcClient
+import com.scruple.wallet.ui.miner.MinerActions
+import com.scruple.wallet.ui.miner.MinerScreen
+import com.scruple.wallet.ui.miner.MinerUiState
 import com.scruple.wallet.ui.theme.ScrupleTheme
 import com.scruple.wallet.ui.wallet.ReceiveSheetContent
 import com.scruple.wallet.ui.wallet.ReceiveUiState
@@ -56,6 +61,7 @@ import com.scruple.wallet.ui.wallet.RecoverImportMode
 import com.scruple.wallet.ui.wallet.SendFormUiState
 import com.scruple.wallet.ui.wallet.SendSheetContent
 import com.scruple.wallet.ui.wallet.WalletActions
+import com.scruple.wallet.ui.wallet.WalletScreen
 import com.scruple.wallet.ui.wallet.WalletSheetMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -117,9 +123,10 @@ class V020ParityIntegrationTest {
     private fun createEnv(
         ecashBackend: FakeV020EcashBackend = FakeV020EcashBackend(),
         poolDirApi: PoolDirectoryApi = FakePoolDirectoryApi(),
+        dsFile: File = tempFolder.newFile("v020_parity_${System.nanoTime()}.preferences_pb").also { it.delete() },
+        walletsDir: File = tempFolder.newFolder("wallets_${System.nanoTime()}"),
+        ecashDir: File = tempFolder.newFolder("ecash_${System.nanoTime()}"),
     ): Pair<AppContainer, MainViewModel> {
-        val dsFile = tempFolder.newFile("v020_parity_${System.nanoTime()}.preferences_pb")
-        dsFile.delete()
         val dataStore = PreferenceDataStoreFactory.create(
             scope = dsScope,
             produceFile = { dsFile },
@@ -129,8 +136,6 @@ class V020ParityIntegrationTest {
             store = settingsRepo,
             clientFactory = { ScrupleRpcClient(it.toEndpointConfig()) },
         )
-        val walletsDir = tempFolder.newFolder("wallets_${System.nanoTime()}")
-        val ecashDir = tempFolder.newFolder("ecash_${System.nanoTime()}")
         val walletStore = FileWalletStore(walletsDir, FakeSqisign)
         val ecashRepo = EcashRepository(ecashBaseDir = ecashDir, backend = ecashBackend)
         val walletRepo = WalletRepository(
@@ -332,6 +337,187 @@ class V020ParityIntegrationTest {
         assertTrue(container.settingsRepository.getSettings().poolProfiles.isEmpty())
     }
 
+    @Test
+    fun lockedPreparedReceive_survivesLockProcessDeathAndClearsOnLockedWalletSwitch_andRecordsActivity() = runBlocking {
+        val dsFile = tempFolder.newFile("locked_prep_${System.nanoTime()}.preferences_pb").also { it.delete() }
+        val walletsDir = tempFolder.newFolder("locked_wallets_${System.nanoTime()}")
+        val ecashDir = tempFolder.newFolder("locked_ecash_${System.nanoTime()}")
+        val backend = FakeV020EcashBackend()
+        val (container, vm) = createEnv(
+            ecashBackend = backend,
+            dsFile = dsFile,
+            walletsDir = walletsDir,
+            ecashDir = ecashDir,
+        )
+
+        // Create encrypted wallet A + encrypted wallet B (B has NO prepared secrets)
+        container.walletRepository.recoverFromMnemonic("wallet-b", vectorBMnemonic, passphrase = "pw-b", gapLimit = 1).getOrThrow()
+        container.walletRepository.recoverFromMnemonic("wallet-a", vectorBMnemonic, passphrase = "pw-a", gapLimit = 1).getOrThrow()
+        waitUntil { vm.walletUiState.value.activeWallet?.name == "wallet-a" && vm.walletUiState.value.ecashState.isReady }
+
+        // Prepare 8 secrets on wallet A
+        vm.ecashActions.onPrepareReceiveSecrets(backend.fedId)
+        waitUntil { vm.walletUiState.value.ecashState.preparedAvailableCount == 8 }
+
+        // 1. Lock wallet A -> aggregate prepared status MUST stay 8 (not drop to 0!)
+        vm.walletActions.onLockWallet()
+        waitUntil { vm.walletUiState.value.activeWallet == null && !vm.walletUiState.value.ecashState.isReady }
+        waitUntil { vm.walletUiState.value.ecashState.preparedAvailableCount == 8 }
+
+        // Verify WalletScreen renders the locked seedless receive control!
+        val lockedStateSnapshot = vm.walletUiState.value
+        composeRule.setContent {
+            ScrupleTheme {
+                WalletScreen(state = lockedStateSnapshot)
+            }
+        }
+        composeRule.onNodeWithText("Receive Bearer eCash While Locked (8 ready)").assertIsDisplayed()
+
+        // 2. Claim a bearer token while locked -> count decrements 8 -> 7 and pendingReceiptCount becomes 1
+        vm.ecashActions.onReceivePreparedWhileLockedSubmit("scashA_locked_bearer_token")
+        waitUntil { backend.receivePreparedCalls == 1 && vm.walletUiState.value.ecashState.preparedAvailableCount == 7 }
+        assertEquals(1, vm.walletUiState.value.ecashState.preparedPendingReceiptCount)
+
+        // 3. Simulate process death while locked (brand new repositories & ViewModel over same dirs)
+        val dsFile2 = tempFolder.newFile("locked_prep_restarted_${System.nanoTime()}.preferences_pb").also { it.delete() }
+        val (container2, vm2) = createEnv(
+            ecashBackend = backend,
+            dsFile = dsFile2,
+            walletsDir = walletsDir,
+            ecashDir = ecashDir,
+        )
+        container2.settingsRepository.setActiveWalletFilename("wallet-a")
+        container2.walletRepository.initialize()
+        waitUntil { vm2.walletUiState.value.lockedWalletTarget?.name == "wallet-a" }
+        waitUntil { vm2.walletUiState.value.ecashState.preparedAvailableCount == 7 }
+
+        // Claim another bearer token after process restart without ever unlocking!
+        vm2.ecashActions.onReceivePreparedWhileLockedSubmit("scashA_after_restart_token")
+        waitUntil { backend.receivePreparedCalls == 2 && vm2.walletUiState.value.ecashState.preparedAvailableCount == 6 }
+        assertEquals(2, vm2.walletUiState.value.ecashState.preparedPendingReceiptCount)
+
+        // 4. Switch locked wallet from wallet-a -> wallet-b: stale count from wallet-a MUST clear to 0!
+        val walletBSummary = vm2.walletUiState.value.wallets.first { it.name == "wallet-b" }
+        vm2.walletActions.onSelectWallet(walletBSummary)
+        waitUntil { container2.walletRepository.state.value.activeWalletName == "wallet-b" }
+        waitUntil { vm2.walletUiState.value.ecashState.preparedAvailableCount == 0 }
+        assertEquals(0, vm2.walletUiState.value.ecashState.preparedPendingReceiptCount)
+
+        // 5. Unlock wallet-a -> pending prepared receipts auto-absorb AND appear in activityHistory once each (no duplicates!)
+        container2.walletRepository.openWallet("wallet-a", "pw-a").getOrThrow()
+        waitUntil { vm2.walletUiState.value.ecashState.isReady && backend.absorbCalls >= 1 }
+        val activity = container2.ecashRepository.state.value.activityHistory
+        assertEquals(2, activity.count { it.kind == "RECEIVED" && it.id.startsWith("prep_") })
+    }
+
+    @Test
+    fun receiveHtlcRefund_appendsReceivedActivityRecord() = runBlocking {
+        val backend = FakeV020EcashBackend()
+        val (container, vm) = createEnv(backend)
+        container.walletRepository.recoverFromMnemonic("master", vectorBMnemonic, gapLimit = 1).getOrThrow()
+        waitUntil { vm.walletUiState.value.ecashState.isReady }
+
+        val res = container.ecashRepository.receiveHtlcRefund("scashA_expired_htlc").getOrThrow()
+        assertEquals(25_000L, res.amountGrains)
+        val activity = container.ecashRepository.state.value.activityHistory
+        assertTrue(
+            "receiveHtlcRefund must append a RECEIVED record to activityHistory",
+            activity.any { it.kind == "RECEIVED" && it.amountGrains == 25_000L && it.id.startsWith("refund_") },
+        )
+    }
+
+    @Test
+    fun subSeedWalletBadge_persistsForNonActiveAndEncryptedLockedWallets() = runBlocking {
+        val walletsDir = tempFolder.newFolder("subseed_badges_${System.nanoTime()}")
+        val ecashDir = tempFolder.newFolder("subseed_badges_ecash_${System.nanoTime()}")
+        val (container, vm) = createEnv(walletsDir = walletsDir, ecashDir = ecashDir)
+
+        // Import encrypted SIP-0003 sub-seed wallet #1, then create primary wallet so sub-seed is non-active
+        container.walletRepository.recoverFromSubSeed(
+            name = "travel-sub",
+            subSeedToken = vectorBSubSeedSlot1,
+            passphrase = "sub-password",
+            gapLimit = 1,
+        ).getOrThrow()
+        container.walletRepository.recoverFromMnemonic(
+            name = "primary-main",
+            mnemonic = vectorBMnemonic,
+            gapLimit = 1,
+        ).getOrThrow()
+        waitUntil { vm.walletUiState.value.activeWallet?.name == "primary-main" }
+
+        // Even while primary-main is active, inactive encrypted travel-sub MUST show Sub #1 badge!
+        val travelRow = vm.walletUiState.value.wallets.first { it.name == "travel-sub" }
+        assertTrue("Non-active encrypted sub-seed wallet must carry isSubSeed=true", travelRow.isSubSeed)
+        assertEquals(1, travelRow.subseedIndex)
+        assertTrue(travelRow.isEncrypted)
+
+        val primaryRow = vm.walletUiState.value.wallets.first { it.name == "primary-main" }
+        assertFalse(primaryRow.isSubSeed)
+        assertNull(primaryRow.subseedIndex)
+
+        // Fresh FileWalletStore after restart still knows travel-sub is Sub #1 without unlocking!
+        val freshStore = FileWalletStore(walletsDir, FakeSqisign)
+        val freshList = freshStore.listWallets()
+        val persistedSub = freshList.first { it.name == "travel-sub" }
+        assertTrue(persistedSub.isSubSeed)
+        assertEquals(1, persistedSub.subseedIndex)
+    }
+
+    @Test
+    fun poolDirectory_gatedToMainnetInUiAndActions() = runBlocking {
+        val api = FakePoolDirectoryApi()
+        val (container, vm) = createEnv(poolDirApi = api)
+
+        // Switch to TESTNET: pool directory actions must NOT hit the Mainnet directory API
+        container.walletRepository.onNetworkChanged(Network.TESTNET, clearChainData = true)
+        waitUntil { vm.walletUiState.value.networkLabel == "TESTNET" }
+        val callsBefore = api.fetchCalls
+        vm.minerActions.onRefreshPoolDirectory()
+        vm.minerActions.onPickDecentralizedPool()
+        vm.minerActions.onSyncRecommendedPools()
+        mainDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("Testnet actions must not call Mainnet pool directory API", callsBefore, api.fetchCalls)
+
+        // Compose UI: PoolDirectoryCard is hidden on TESTNET
+        composeRule.setContent {
+            ScrupleTheme {
+                MinerScreen(
+                    state = MinerUiState(
+                        targetMode = MiningTargetMode.POOL,
+                        networkLabel = "TESTNET",
+                    ),
+                    actions = MinerActions(),
+                )
+            }
+        }
+        composeRule.onNodeWithText("Pick Decentralized").assertDoesNotExist()
+    }
+
+    @Test
+    fun recoverPreparedPending_wiredEndToEndForLockedAndUnlockedStates() = runBlocking {
+        val backend = FakeV020EcashBackend()
+        val (container, vm) = createEnv(backend)
+        container.walletRepository.recoverFromMnemonic("master", vectorBMnemonic, passphrase = "pw", gapLimit = 1).getOrThrow()
+        waitUntil { vm.walletUiState.value.ecashState.isReady }
+
+        vm.ecashActions.onPrepareReceiveSecrets(backend.fedId)
+        waitUntil { vm.walletUiState.value.ecashState.preparedAvailableCount == 8 }
+
+        // Simulate 1 interrupted WAL swap while locked -> recoverPreparedPending transitions WAL -> pending receipt
+        backend.simulateInterruptedPreparedWal(1)
+        vm.walletActions.onLockWallet()
+        waitUntil { vm.walletUiState.value.activeWallet == null && vm.walletUiState.value.ecashState.preparedPendingWalCount == 1 }
+
+        vm.ecashActions.onRecoverPreparedPending(null)
+        waitUntil { backend.recoverPreparedPendingCalls == 1 && vm.walletUiState.value.ecashState.preparedPendingWalCount == 0 }
+        assertEquals(1, vm.walletUiState.value.ecashState.preparedPendingReceiptCount)
+
+        // Unlock -> auto-absorbs recovered receipt into wallet balance and activity
+        container.walletRepository.openWallet("master", "pw").getOrThrow()
+        waitUntil { vm.walletUiState.value.ecashState.isReady && backend.absorbCalls >= 1 }
+    }
+
     private object FakeSqisign : SqisignBackend {
         override fun isAvailable(): Boolean = true
         override fun keypairFromSeed32(seed32: ByteArray): Pair<ByteArray, ByteArray> =
@@ -341,8 +527,10 @@ class V020ParityIntegrationTest {
     }
 
     private class FakePoolDirectoryApi : PoolDirectoryApi {
-        override suspend fun fetchDirectory(expectedNetwork: Network): Result<PoolDirectorySnapshot> =
-            Result.success(
+        var fetchCalls: Int = 0
+        override suspend fun fetchDirectory(expectedNetwork: Network): Result<PoolDirectorySnapshot> {
+            fetchCalls++
+            return Result.success(
                 PoolDirectorySnapshot(
                     schemaVersion = "1",
                     network = expectedNetwork.rpcName,
@@ -419,6 +607,7 @@ class V020ParityIntegrationTest {
                     ),
                 ),
             )
+        }
     }
 
     private class FakeV020EcashBackend : EcashBackend {
@@ -428,6 +617,23 @@ class V020ParityIntegrationTest {
         var lastHtlcDigest: String? = null
         var lastHtlcLocktime: Long? = null
         var absorbCalls: Int = 0
+        var receivePreparedCalls: Int = 0
+        var recoverPreparedPendingCalls: Int = 0
+
+        private data class PrepStoreState(
+            var available: Int = 0,
+            var pendingWal: Int = 0,
+            val pendingReceipts: MutableList<EcashImportedPreparedReceiptDto> = mutableListOf(),
+        )
+        private val prepStores = HashMap<String, PrepStoreState>()
+        private var lastPrepDirKey: String? = null
+
+        fun simulateInterruptedPreparedWal(count: Int) {
+            val key = lastPrepDirKey ?: return
+            val st = prepStores.getOrPut(key) { PrepStoreState() }
+            st.pendingWal += count
+        }
+
         private var currentSnap = EcashSnapshotDto(
             network = "mainnet",
             sqisignPubkeyHex = "11".repeat(83),
@@ -497,16 +703,78 @@ class V020ParityIntegrationTest {
             return EcashSendResultDto("sent_htlc_1", "scashAhtlc1", amountGrains, 1L, 0L, currentSnap)
         }
         override fun receive(tokenStr: String) = EcashReceiveResultDto(fedId, 10_000L, 0, 1, currentSnap)
+        override fun receiveHtlcRefund(tokenStr: String) = EcashReceiveResultDto(fedId, 25_000L, 0, 4, currentSnap)
         override fun checkSentHtlcPreimage(sentId: String) =
             EcashHtlcPreimageStatusDto(status = "CLAIMED", preimageHex = "cc".repeat(32))
-        override fun prepareReceiveSecrets(fedIdHex: String, targetCount: Int, preparedDir: String, network: String) =
-            EcashPreparedReceiveStatusDto(network = network, availableSecretCount = targetCount)
+        override fun prepareReceiveSecrets(fedIdHex: String, targetCount: Int, preparedDir: String, network: String): EcashPreparedReceiveStatusDto {
+            lastPrepDirKey = preparedDir
+            val st = prepStores.getOrPut(preparedDir) { PrepStoreState() }
+            st.available = targetCount
+            return EcashPreparedReceiveStatusDto(
+                network = network,
+                availableSecretCount = st.available,
+                pendingReceiptCount = st.pendingReceipts.size,
+                pendingWalCount = st.pendingWal,
+                pendingReceiptsTotalGrains = st.pendingReceipts.sumOf { it.amountGrains },
+            )
+        }
+        override fun getPreparedReceiveStatus(preparedDir: String, network: String, fedIdHex: String?): EcashPreparedReceiveStatusDto {
+            val st = prepStores[preparedDir] ?: return EcashPreparedReceiveStatusDto(network = network)
+            return EcashPreparedReceiveStatusDto(
+                network = network,
+                availableSecretCount = st.available,
+                pendingReceiptCount = st.pendingReceipts.size,
+                pendingWalCount = st.pendingWal,
+                pendingReceiptsTotalGrains = st.pendingReceipts.sumOf { it.amountGrains },
+            )
+        }
+        override fun recoverPreparedPending(preparedDir: String, network: String, fedIdHex: String?): EcashPreparedReceiveStatusDto {
+            recoverPreparedPendingCalls++
+            val st = prepStores.getOrPut(preparedDir) { PrepStoreState() }
+            if (st.pendingWal > 0) {
+                repeat(st.pendingWal) { idx ->
+                    st.pendingReceipts.add(
+                        EcashImportedPreparedReceiptDto(
+                            receiptId = "rcpt_wal_${recoverPreparedPendingCalls}_$idx",
+                            fedId = fedId,
+                            amountGrains = 30_000L,
+                        ),
+                    )
+                }
+                st.pendingWal = 0
+            }
+            return getPreparedReceiveStatus(preparedDir, network, fedIdHex)
+        }
         override fun absorbPreparedReceipts(preparedDir: String, network: String): EcashAbsorbPreparedResultDto {
             absorbCalls++
-            return EcashAbsorbPreparedResultDto(importedCount = 1, totalImportedGrains = 50_000L, acknowledgedCount = 1, snapshot = currentSnap)
+            val st = prepStores[preparedDir]
+            val imported = st?.pendingReceipts?.toList().orEmpty()
+            st?.pendingReceipts?.clear()
+            return EcashAbsorbPreparedResultDto(
+                importedCount = imported.size,
+                totalImportedGrains = imported.sumOf { it.amountGrains },
+                acknowledgedCount = imported.size,
+                importedReceipts = imported,
+                snapshot = currentSnap,
+            )
         }
-        override fun receivePrepared(preparedDir: String, network: String, tokenStr: String) =
-            EcashPreparedReceiveResultDto("rcpt_1", fedId, 50_000L, 0, 2, 7, 1)
+        override fun receivePrepared(preparedDir: String, network: String, tokenStr: String): EcashPreparedReceiveResultDto {
+            receivePreparedCalls++
+            val st = prepStores.getOrPut(preparedDir) { PrepStoreState() }
+            require(st.available > 0) { "No prepared secrets available" }
+            st.available -= 1
+            val rcptId = "rcpt_$receivePreparedCalls"
+            st.pendingReceipts.add(EcashImportedPreparedReceiptDto(rcptId, fedId, 50_000L))
+            return EcashPreparedReceiveResultDto(
+                receiptId = rcptId,
+                fedId = fedId,
+                amountGrains = 50_000L,
+                treeId = 0,
+                leafIndex = receivePreparedCalls,
+                remainingAvailableCount = st.available,
+                pendingReceiptCount = st.pendingReceipts.size,
+            )
+        }
         override fun melt(fedIdHex: String, address: String, amountGrains: Long, speed: EcashMeltSpeed, useRefundNote: Boolean): EcashMeltSubmitResultDto = error("unused")
         override fun pollMelt(fedIdHex: String, quoteId: String): EcashMeltPollResultDto = error("unused")
         override fun restoreFederation(fedIdHex: String, gapLimit: Int) = EcashRestoreResultDto(fedIdHex, snapshot = currentSnap)

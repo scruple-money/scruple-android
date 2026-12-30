@@ -167,6 +167,7 @@ fun EcashActiveSheetHost(
                             detail = state.fedDetail,
                             preparedAvailableCount = state.preparedAvailableCount,
                             preparedPendingReceiptCount = state.preparedPendingReceiptCount,
+                            preparedPendingWalCount = state.preparedPendingWalCount,
                             preparedPendingTotalGrains = state.preparedPendingTotalGrains,
                             actions = actions,
                             onClose = actions::onDismissSheet,
@@ -1569,6 +1570,7 @@ private fun EcashMintDetailSheetContent(
     detail: EcashFedDetailUiState,
     preparedAvailableCount: Int,
     preparedPendingReceiptCount: Int,
+    preparedPendingWalCount: Int,
     preparedPendingTotalGrains: Long,
     actions: EcashActions,
     onClose: () -> Unit,
@@ -1639,6 +1641,9 @@ private fun EcashMintDetailSheetContent(
                         "$preparedPendingReceiptCount (℈${formatGrainsToXsl(preparedPendingTotalGrains)} XSL)",
                     )
                 }
+                if (preparedPendingWalCount > 0) {
+                    InfoRow("Interrupted Swaps (WAL)", "$preparedPendingWalCount")
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.sm),
@@ -1660,6 +1665,18 @@ private fun EcashMintDetailSheetContent(
                         ) {
                             Text("Import Pending")
                         }
+                    }
+                }
+                if (preparedPendingWalCount > 0) {
+                    OutlinedButton(
+                        onClick = { actions.onRecoverPreparedPending(mint.federationId) },
+                        enabled = !detail.isWorking,
+                        shape = CircleShape,
+                        border = BorderStroke(ScrupleStroke.hairline, semantic.warning.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = semantic.warning),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Recover Pending Seedless Swap ($preparedPendingWalCount)")
                     }
                 }
             }

@@ -195,6 +195,7 @@ data class MinerUiState(
 ) {
     val isRunningOrPaused: Boolean get() = status.isRunningOrPaused
     val isPaused: Boolean get() = status.isPaused
+    val isMainnet: Boolean get() = networkLabel.equals("MAINNET", ignoreCase = true)
     val isSoloSessionActive: Boolean get() = isRunningOrPaused && mode != MiningMode.POOL
     val isPoolSessionActive: Boolean get() = isRunningOrPaused && mode == MiningMode.POOL
     val canStartMining: Boolean get() = !isRunningOrPaused && walletReady && nodeConnected

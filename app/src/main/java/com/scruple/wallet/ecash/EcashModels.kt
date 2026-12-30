@@ -378,10 +378,18 @@ data class EcashPreparedReceiveResultDto(
 )
 
 @Serializable
+data class EcashImportedPreparedReceiptDto(
+    @SerialName("receipt_id") val receiptId: String,
+    @SerialName("fed_id") val fedId: String,
+    @SerialName("amount_grains") val amountGrains: Long,
+)
+
+@Serializable
 data class EcashAbsorbPreparedResultDto(
     @SerialName("imported_count") val importedCount: Int = 0,
     @SerialName("total_imported_grains") val totalImportedGrains: Long = 0L,
     @SerialName("acknowledged_count") val acknowledgedCount: Int = 0,
+    @SerialName("imported_receipts") val importedReceipts: List<EcashImportedPreparedReceiptDto> = emptyList(),
     val snapshot: EcashSnapshotDto,
 )
 

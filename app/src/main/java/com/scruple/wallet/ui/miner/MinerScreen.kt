@@ -156,9 +156,11 @@ fun MinerScreen(
                 PoolProfilesCard(state = state, actions = actions)
             }
 
-            // 2b. Live Decentralized Pool Recommendations from pools.scruple.money
-            item(key = "pool_directory") {
-                PoolDirectoryCard(state = state, actions = actions)
+            // 2b. Live Decentralized Pool Recommendations from pools.scruple.money (Mainnet only)
+            if (state.isMainnet) {
+                item(key = "pool_directory") {
+                    PoolDirectoryCard(state = state, actions = actions)
+                }
             }
 
             // 3. Lightweight Pool Stats (shown when a pool profile is selected)

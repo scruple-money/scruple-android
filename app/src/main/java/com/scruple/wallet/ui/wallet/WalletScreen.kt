@@ -236,11 +236,14 @@ fun WalletScreen(
                             hasMultipleWallets = state.wallets.size > 1,
                             onboarding = state.onboardingState,
                             preparedReceiveAvailableCount = state.ecashState.preparedAvailableCount,
+                            preparedReceivePendingReceiptCount = state.ecashState.preparedPendingReceiptCount,
+                            preparedReceivePendingWalCount = state.ecashState.preparedPendingWalCount,
                             onPassphraseChanged = actions::onOnboardingPassphraseChanged,
                             onUnlockSubmit = actions::onUnlockWalletSubmit,
                             onOpenUnencrypted = { actions.onSelectWallet(resolvedLockedTarget) },
                             onOpenSwitcher = { actions.onOpenSheet(WalletSheetMode.SWITCHER) },
                             onClaimPreparedBearer = ecashActions::onReceivePreparedWhileLockedSubmit,
+                            onRecoverPreparedPending = { ecashActions.onRecoverPreparedPending(null) },
                         )
                     }
                 } else {
@@ -542,11 +545,14 @@ private fun WalletLockedUnlockCard(
     hasMultipleWallets: Boolean,
     onboarding: WalletOnboardingUiState,
     preparedReceiveAvailableCount: Int = 0,
+    preparedReceivePendingReceiptCount: Int = 0,
+    preparedReceivePendingWalCount: Int = 0,
     onPassphraseChanged: (String) -> Unit,
     onUnlockSubmit: () -> Unit,
     onOpenUnencrypted: () -> Unit,
     onOpenSwitcher: () -> Unit,
     onClaimPreparedBearer: (String) -> Unit = {},
+    onRecoverPreparedPending: () -> Unit = {},
 ) {
     val semantic = MaterialTheme.scrupleColors
     var revealPassphrase by remember(wallet.id) { mutableStateOf(false) }
@@ -580,11 +586,22 @@ private fun WalletLockedUnlockCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(
-                    text = "Unlock ${wallet.name}",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                ) {
+                    Text(
+                        text = "Unlock ${wallet.name}",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (wallet.isSubSeed) {
+                        StatusPill(
+                            text = wallet.subseedIndex?.let { "Sub #$it" } ?: "Sub-Seed",
+                            tone = StatusTone.INFO,
+                        )
+                    }
+                }
                 Text(
                     text = if (wallet.isEncrypted) {
                         "Enter your passphrase to open your wallet."
@@ -670,51 +687,74 @@ private fun WalletLockedUnlockCard(
                 }
             }
 
-            if (preparedReceiveAvailableCount > 0) {
+            if (preparedReceiveAvailableCount > 0 ||
+                preparedReceivePendingReceiptCount > 0 ||
+                preparedReceivePendingWalCount > 0
+            ) {
                 HorizontalDivider(color = semantic.hairline)
-                if (!showSeedlessReceive) {
-                    OutlinedButton(
-                        onClick = { showSeedlessReceive = true },
-                        shape = CircleShape,
-                        border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Receive Bearer eCash While Locked ($preparedReceiveAvailableCount ready)")
-                    }
-                } else {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
-                    ) {
-                        Text(
-                            text = "Seedless Bearer Receive ($preparedReceiveAvailableCount secrets ready)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        OutlinedTextField(
-                            value = seedlessTokenInput,
-                            onValueChange = { seedlessTokenInput = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            placeholder = { Text("Paste scashA… bearer payment code") },
-                            textStyle = ScrupleTextStyles.monoData,
-                            minLines = 2,
-                            maxLines = 3,
-                            shape = RoundedCornerShape(ScrupleRadius.md),
-                        )
-                        Button(
-                            onClick = {
-                                val raw = seedlessTokenInput.trim()
-                                if (raw.isNotEmpty()) {
-                                    onClaimPreparedBearer(raw)
-                                    seedlessTokenInput = ""
-                                }
-                            },
-                            enabled = seedlessTokenInput.trim().startsWith("scashA"),
+                if (preparedReceiveAvailableCount > 0) {
+                    if (!showSeedlessReceive) {
+                        OutlinedButton(
+                            onClick = { showSeedlessReceive = true },
                             shape = CircleShape,
+                            border = BorderStroke(ScrupleStroke.hairline, semantic.hairline),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Swap & Claim Without Unlocking")
+                            Text("Receive Bearer eCash While Locked ($preparedReceiveAvailableCount ready)")
                         }
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(ScrupleSpacing.xs),
+                        ) {
+                            Text(
+                                text = "Seedless Bearer Receive ($preparedReceiveAvailableCount secrets ready)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = seedlessTokenInput,
+                                onValueChange = { seedlessTokenInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                placeholder = { Text("Paste scashA… bearer payment code") },
+                                textStyle = ScrupleTextStyles.monoData,
+                                minLines = 2,
+                                maxLines = 3,
+                                shape = RoundedCornerShape(ScrupleRadius.md),
+                            )
+                            Button(
+                                onClick = {
+                                    val raw = seedlessTokenInput.trim()
+                                    if (raw.isNotEmpty()) {
+                                        onClaimPreparedBearer(raw)
+                                        seedlessTokenInput = ""
+                                    }
+                                },
+                                enabled = seedlessTokenInput.trim().startsWith("scashA"),
+                                shape = CircleShape,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Swap & Claim Without Unlocking")
+                            }
+                        }
+                    }
+                }
+                if (preparedReceivePendingReceiptCount > 0) {
+                    Text(
+                        text = "$preparedReceivePendingReceiptCount seedless receipt(s) queued — unlock to import into balance.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.positive,
+                    )
+                }
+                if (preparedReceivePendingWalCount > 0) {
+                    OutlinedButton(
+                        onClick = onRecoverPreparedPending,
+                        shape = CircleShape,
+                        border = BorderStroke(ScrupleStroke.hairline, semantic.warning.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = semantic.warning),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Recover Pending Swap ($preparedReceivePendingWalCount)")
                     }
                 }
             }
