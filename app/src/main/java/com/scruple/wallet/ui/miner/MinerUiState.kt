@@ -63,6 +63,45 @@ data class PoolWorkerItemUi(
 )
 
 /**
+ * Live directory pool entry fetched from `https://pools.scruple.money/api/v1/pools`.
+ */
+@Immutable
+data class PoolDirectoryEntryUi(
+    val id: String,
+    val name: String,
+    val wsUrl: String,
+    val regionLabel: String = "",
+    val feeBps: Int = 0,
+    val minPayoutGrains: Long = 0L,
+    val networkSharePct: Double = 0.0,
+    val hashrateHps: Long = 0L,
+    val workers: Int = 0,
+    val decentralizationScore: Int = 0,
+    val isRecommended: Boolean = false,
+    val isOnline: Boolean = false,
+    val isTls: Boolean = true,
+    val isSaved: Boolean = false,
+    val isActive: Boolean = false,
+    val cautionReason: String? = null,
+)
+
+@Immutable
+data class PoolDirectoryUiState(
+    val entries: List<PoolDirectoryEntryUi> = emptyList(),
+    val recommendedCount: Int = 0,
+    val onlineCount: Int = 0,
+    val riskLevel: String = "healthy",
+    val hhiNetwork: Int = 0,
+    val soloUnknownSharePct: Double = 0.0,
+    val alertTitle: String? = null,
+    val alertMessage: String? = null,
+    val filterUnder25Only: Boolean = true,
+    val isLoading: Boolean = false,
+    val hasLoaded: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+/**
  * Lightweight pooled mining state combining live `scruple-pool-v1` WS telemetry with optional
  * `/api/v1/stats` & `/api/v1/miner/{addr}` REST summaries.
  */
@@ -73,6 +112,7 @@ data class PoolMinerUiState(
     val defaultWalletPayoutAddress: String? = null,
     val editorOpen: Boolean = false,
     val editorDraft: PoolProfileDraftUi = PoolProfileDraftUi(),
+    val directory: PoolDirectoryUiState = PoolDirectoryUiState(),
     val isPoolSessionActive: Boolean = false,
     val connectedWs: Boolean = false,
     val plaintextWs: Boolean = false,
@@ -252,4 +292,10 @@ data class MinerActions(
     val onRefreshPoolStats: () -> Unit = {},
     val onLoadWalletPoolStats: () -> Unit = {},
     val onOpenPoolsDirectory: () -> Unit = {},
+    val onRefreshPoolDirectory: () -> Unit = {},
+    val onPickDecentralizedPool: () -> Unit = {},
+    val onSyncRecommendedPools: () -> Unit = {},
+    val onToggleDirectoryUnder25Filter: (Boolean) -> Unit = {},
+    val onUseDirectoryPool: (String) -> Unit = {},
+    val onSaveDirectoryPool: (String) -> Unit = {},
 )

@@ -20,7 +20,12 @@ import com.scruple.wallet.miner.MinerWorkSource
 import com.scruple.wallet.miner.MiningMode
 import com.scruple.wallet.miner.PayoutAddress
 import com.scruple.wallet.miner.pool.MiningTargetMode
+import com.scruple.wallet.miner.pool.OkHttpPoolDirectoryClient
 import com.scruple.wallet.miner.pool.OkHttpPoolRestClient
+import com.scruple.wallet.miner.pool.PoolDirectoryApi
+import com.scruple.wallet.miner.pool.PoolDirectoryEntry
+import com.scruple.wallet.miner.pool.PoolDirectoryLogic
+import com.scruple.wallet.miner.pool.PoolDirectorySnapshot
 import com.scruple.wallet.miner.pool.PoolMineConfig
 import com.scruple.wallet.miner.pool.PoolProtocol
 import com.scruple.wallet.miner.pool.PoolRestApi
@@ -59,6 +64,7 @@ class MinerRepository(
     private val appContext: Context? = null,
     private val useForegroundService: Boolean = (appContext != null),
     private val poolRestApi: PoolRestApi = OkHttpPoolRestClient(),
+    private val poolDirectoryApi: PoolDirectoryApi = OkHttpPoolDirectoryClient(),
 ) : MinerWorkSource {
 
     private val _poolRestOverview = MutableStateFlow<PoolRestOverview?>(null)
@@ -69,6 +75,15 @@ class MinerRepository(
 
     private val _poolRestRefreshing = MutableStateFlow(false)
     val poolRestRefreshing: StateFlow<Boolean> = _poolRestRefreshing.asStateFlow()
+
+    private val _poolDirectory = MutableStateFlow<PoolDirectorySnapshot?>(null)
+    val poolDirectory: StateFlow<PoolDirectorySnapshot?> = _poolDirectory.asStateFlow()
+
+    private val _poolDirectoryError = MutableStateFlow<String?>(null)
+    val poolDirectoryError: StateFlow<String?> = _poolDirectoryError.asStateFlow()
+
+    private val _poolDirectoryLoading = MutableStateFlow(false)
+    val poolDirectoryLoading: StateFlow<Boolean> = _poolDirectoryLoading.asStateFlow()
 
     /** Live solo/pool miner telemetry stream from the single shared [MinerController]. */
     val telemetry: StateFlow<MinerTelemetry>
@@ -408,6 +423,149 @@ class MinerRepository(
     fun clearPoolStatsCache() {
         _poolRestOverview.value = null
         _poolRestError.value = null
+    }
+
+    /**
+     * Fetch live pool telemetry and decentralization recommendations from
+     * `https://pools.scruple.money/api/v1/pools` (Mainnet).
+     */
+    suspend fun refreshPoolDirectory(
+        expectedNetwork: Network = walletRepository.state.value.activeNetwork,
+    ): Result<PoolDirectorySnapshot> {
+        _poolDirectoryLoading.value = true
+        return try {
+            val result = poolDirectoryApi.fetchDirectory(expectedNetwork)
+            result.fold(
+                onSuccess = { snapshot ->
+                    _poolDirectory.value = snapshot
+                    _poolDirectoryError.value = null
+                },
+                onFailure = { err ->
+                    _poolDirectoryError.value = PoolUrlValidator.sanitizePoolDisplayStr(
+                        err.message ?: err::class.simpleName ?: "Pool directory unavailable",
+                        160,
+                    )
+                },
+            )
+            result
+        } finally {
+            _poolDirectoryLoading.value = false
+        }
+    }
+
+    /**
+     * First-launch Mainnet prepopulation matching `scruple` PR #70:
+     * - Only runs on Mainnet when no pools have ever been saved or prepopulated yet.
+     * - Saves only healthy, online, synced TLS (`wss://`) pools strictly below the 25% share cap
+     *   (never importing remote `custom_address`).
+     * - Places an inverse-share-weighted pick at index `0` as the active default pool to spread
+     *   new miners across smaller pools for network decentralization.
+     * - Respects existing or intentionally cleared pool lists on subsequent launches.
+     */
+    suspend fun prepopulateMainnetPoolsIfNeeded(): Result<Int> {
+        val activeNet = walletRepository.state.value.activeNetwork
+        if (activeNet != Network.MAINNET) return Result.success(0)
+        val settings = settingsRepository.getSettings()
+        if (settings.poolDirectoryPrepopulated || settings.poolProfiles.isNotEmpty()) {
+            return Result.success(0)
+        }
+        val snapshot = refreshPoolDirectory(Network.MAINNET).getOrElse {
+            return Result.failure(it)
+        }
+        val recommended = snapshot.recommendedPools
+        if (recommended.isEmpty()) {
+            return Result.success(0)
+        }
+        val picked = PoolDirectoryLogic.pickWeightedDecentralizedPool(recommended)
+            ?: recommended.first()
+        val orderedEntries = listOf(picked) + recommended.filterNot {
+            PoolDirectoryLogic.canonicalPoolUrlKey(it.wsUrl) == PoolDirectoryLogic.canonicalPoolUrlKey(picked.wsUrl)
+        }
+        val profiles = orderedEntries.map { PoolDirectoryLogic.toSavedPoolProfile(it) }
+        val activeId = profiles.firstOrNull()?.id
+        settingsRepository.savePoolProfiles(profiles, activeId)
+        return Result.success(profiles.size)
+    }
+
+    /**
+     * Save (if not already present by canonical URL) and optionally select a directory pool.
+     */
+    suspend fun saveDirectoryPool(
+        entry: PoolDirectoryEntry,
+        selectAsActive: Boolean,
+    ): Result<SavedPoolProfile> = try {
+        val settings = settingsRepository.getSettings()
+        val targetKey = PoolDirectoryLogic.canonicalPoolUrlKey(entry.wsUrl)
+        val existing = settings.poolProfiles.firstOrNull {
+            PoolDirectoryLogic.canonicalPoolUrlKey(it.url) == targetKey
+        }
+        if (existing != null) {
+            if (selectAsActive) {
+                settingsRepository.setActivePoolId(existing.id)
+                if (_poolRestOverview.value?.poolUrl != existing.url) {
+                    _poolRestOverview.value = null
+                    _poolRestError.value = null
+                }
+            }
+            Result.success(existing)
+        } else {
+            val profile = PoolDirectoryLogic.toSavedPoolProfile(entry)
+            savePoolProfile(profile, selectAsActive = selectAsActive)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    /**
+     * Roll an inverse-share-weighted recommended pool from the directory (excluding the currently
+     * selected pool when another healthy pool exists), save it if needed, and make it active.
+     */
+    suspend fun pickAndSelectDecentralizedPool(): Result<SavedPoolProfile> = try {
+        val snap = _poolDirectory.value
+            ?: refreshPoolDirectory(walletRepository.state.value.activeNetwork).getOrThrow()
+        val settings = settingsRepository.getSettings()
+        val currentUrl = settings.poolProfiles
+            .firstOrNull { it.id == settings.activePoolId }
+            ?.url
+        val picked = PoolDirectoryLogic.pickWeightedDecentralizedPool(
+            pools = snap.pools,
+            excludeUrl = currentUrl,
+        ) ?: throw IllegalStateException("No healthy recommended (<25% share) TLS pools available right now")
+        saveDirectoryPool(picked, selectAsActive = true)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    /** Merge all currently recommended (<25% share, online, synced, TLS) directory pools into Saved Pools. */
+    suspend fun syncRecommendedDirectoryPools(): Result<Int> = try {
+        val snap = _poolDirectory.value
+            ?: refreshPoolDirectory(walletRepository.state.value.activeNetwork).getOrThrow()
+        val recommended = snap.recommendedPools
+        if (recommended.isEmpty()) {
+            Result.success(0)
+        } else {
+            val settings = settingsRepository.getSettings()
+            val existingKeys = settings.poolProfiles
+                .map { PoolDirectoryLogic.canonicalPoolUrlKey(it.url) }
+                .toHashSet()
+            val toAdd = recommended
+                .filter { PoolDirectoryLogic.canonicalPoolUrlKey(it.wsUrl) !in existingKeys }
+                .map { PoolDirectoryLogic.toSavedPoolProfile(it) }
+            if (toAdd.isNotEmpty()) {
+                val merged = settings.poolProfiles + toAdd
+                val activeId = settings.activePoolId ?: merged.firstOrNull()?.id
+                settingsRepository.savePoolProfiles(merged, activeId)
+            }
+            Result.success(toAdd.size)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
     }
 
     fun pauseMining(reason: String = "Mining paused by user.") {

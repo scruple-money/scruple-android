@@ -225,11 +225,18 @@ class SettingsRepository(
         val encoded = json.encodeToString(ListSerializer(SavedPoolProfile.serializer()), sanitized)
         dataStore.edit { prefs ->
             prefs[KEY_POOL_PROFILES_JSON] = encoded
+            prefs[KEY_POOL_DIRECTORY_PREPOPULATED] = true
             if (resolvedActiveId.isNullOrBlank()) {
                 prefs.remove(KEY_ACTIVE_POOL_ID)
             } else {
                 prefs[KEY_ACTIVE_POOL_ID] = resolvedActiveId
             }
+        }
+    }
+
+    suspend fun markPoolDirectoryPrepopulated() {
+        dataStore.edit { prefs ->
+            prefs[KEY_POOL_DIRECTORY_PREPOPULATED] = true
         }
     }
 
@@ -305,6 +312,7 @@ class SettingsRepository(
             minerPreferences = minerPrefs,
             poolProfiles = poolProfiles,
             activePoolId = resolvedActivePoolId,
+            poolDirectoryPrepopulated = prefs[KEY_POOL_DIRECTORY_PREPOPULATED] ?: poolProfiles.isNotEmpty(),
             miningTargetMode = miningTargetMode,
             electrumFallbackEnabled = prefs[KEY_ELECTRUM_FALLBACK_ENABLED] ?: true,
         )
@@ -328,6 +336,7 @@ class SettingsRepository(
 
         private val KEY_POOL_PROFILES_JSON = stringPreferencesKey("pool_profiles_json")
         private val KEY_ACTIVE_POOL_ID = stringPreferencesKey("active_pool_id")
+        private val KEY_POOL_DIRECTORY_PREPOPULATED = booleanPreferencesKey("pool_directory_prepopulated")
         private val KEY_MINING_TARGET_MODE = stringPreferencesKey("mining_target_mode")
         private val KEY_ELECTRUM_FALLBACK_ENABLED = booleanPreferencesKey("electrum_fallback_enabled")
 
